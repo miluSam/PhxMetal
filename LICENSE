@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 miluSam / PhxMetal Contributors
+Copyright (c) 2026 miluSam
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,12 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
--------------------------------------------------------------------------------
-Third-Party Notices & Upstream Patches:
-- `kext/PhxGPU/clearstate_gfx11.h`, `kext/PhxGPU/mes_v11_api_def.h`, and
-  `kext/PhxGPU/psp_gfx_if.h` are AMD hardware interface definitions distributed
-  under the MIT License (Copyright Advanced Micro Devices, Inc.).
-- `patches/mesa_aco_optimizer.patch` applies to upstream Mesa ACO (MIT License).
-- `patches/openusb4_amd_phoenix.patch` applies to upstream OpenUSB4
-  (https://github.com/yuanshuai2017/OpenUSB4, BSD-3-Clause License).

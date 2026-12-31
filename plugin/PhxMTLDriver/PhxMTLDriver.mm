@@ -1467,7 +1467,32 @@ struct PhxCmdOp {
     BOOL _preambleEmitted;
     uint32_t _lastGsOutPrim;
     float _blendColor[4];
+    // GFX11 render-pass dirty-state tracking (eliminates redundant context rolls & 3.2KB arg copies)
+    BOOL _rtStateEmitted;
+    BOOL _rtValid[4];
+    uint32_t _rtCbInfoBase[4];
+    uint32_t _rtCbAttrib[4];
+    PhxMTLPluginRenderPipeline *_emittedPso;
+    uint32_t _emittedScratchBytes;
+    BOOL _vpDirty;
+    BOOL _scDirty;
+    BOOL _blendColDirty;
+    BOOL _cullDirty;
+    BOOL _dsDirty;
+    BOOL _vsArgsDirty;
+    BOOL _fsArgsDirty;
+    uint32_t _lastIdxResetVal;
+    uint32_t _lastPrim;
+    uint32_t _lastIdxType;
+    uint32_t _lastInstCount;
+    uint64_t _lastVsArgVa;
+    uint64_t _lastFsArgVa;
+    uint32_t _lastVertexStart;
+    uint32_t _lastBaseInstance;
+    BOOL _lastVsUserDataValid;
+    BOOL _lastFsUserDataValid;
 }
+- (void)invalidateEmittedState;
 @end
 
 @interface PhxMTLPluginBlitEncoder : _MTLObjectWithLabel <MTLBlitCommandEncoder> {
@@ -1800,14 +1825,46 @@ struct PhxCmdOp {
 // ---- Render Encoder Implementation (Verified GFX11 NGG Hardware Rasterization) ------------------
 
 @implementation PhxMTLPluginRenderEncoder
+- (instancetype)init {
+    if ((self = [super init])) {
+        [self invalidateEmittedState];
+    }
+    return self;
+}
+- (void)invalidateEmittedState {
+    _rtStateEmitted = NO;
+    _emittedPso = nil;
+    _emittedScratchBytes = 0u;
+    _vpDirty = YES;
+    _scDirty = YES;
+    _blendColDirty = YES;
+    _cullDirty = YES;
+    _dsDirty = YES;
+    _vsArgsDirty = YES;
+    _fsArgsDirty = YES;
+    _lastIdxResetVal = 0u;
+    _lastPrim = 0xFFFFFFFFu;
+    _lastIdxType = 0xFFFFFFFFu;
+    _lastInstCount = 0u;
+    _lastVsArgVa = 0ull;
+    _lastFsArgVa = 0ull;
+    _lastVertexStart = 0u;
+    _lastBaseInstance = 0u;
+    _lastVsUserDataValid = NO;
+    _lastFsUserDataValid = NO;
+}
 - (id<MTLDevice>)device { return _cb ? _cb->_dev : nil; }
 - (uint64_t)globalTraceObjectID { return reinterpret_cast<uintptr_t>(self); }
 - (NSUInteger)getType { return 0; }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
-    _pso = static_cast<PhxMTLPluginRenderPipeline *>(pipelineState);
+    PhxMTLPluginRenderPipeline *next = static_cast<PhxMTLPluginRenderPipeline *>(pipelineState);
+    const uint32_t prevColIn = _pso ? _pso->_psCompiled.colorInputMask : 0u;
+    const uint32_t nextColIn = next ? next->_psCompiled.colorInputMask : 0u;
+    if (nextColIn != 0u && nextColIn != prevColIn) _fsArgsDirty = YES;
+    _pso = next;
     if (_pso) [_cb->_retainedObjects addObject:_pso];
 }
-- (void)setViewport:(MTLViewport)viewport { _viewport = viewport; _hasViewport = YES; }
+- (void)setViewport:(MTLViewport)viewport { _viewport = viewport; _hasViewport = YES; _vpDirty = YES; }
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
     if (count > 1) {
         static std::atomic<uint32_t> sMvLog{0};
@@ -1815,7 +1872,7 @@ struct PhxCmdOp {
     }
     if (viewports && count > 0) [self setViewport:viewports[0]];
 }
-- (void)setScissorRect:(MTLScissorRect)rect { _scissor = rect; _hasScissor = YES; }
+- (void)setScissorRect:(MTLScissorRect)rect { _scissor = rect; _hasScissor = YES; _scDirty = YES; }
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
     if (count > 1) {
         static std::atomic<uint32_t> sMsLog{0};
@@ -1824,29 +1881,44 @@ struct PhxCmdOp {
     if (scissorRects && count > 0) [self setScissorRect:scissorRects[0]];
 }
 - (void)setCullMode:(MTLCullMode)cullMode {
-    _cullFront = (cullMode == MTLCullModeFront);
-    _cullBack  = (cullMode == MTLCullModeBack);
+    const BOOL cf = (cullMode == MTLCullModeFront);
+    const BOOL cb = (cullMode == MTLCullModeBack);
+    if (cf != _cullFront || cb != _cullBack) { _cullFront = cf; _cullBack = cb; _cullDirty = YES; }
 }
 - (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding {
-    _ccwFront = (frontFacingWinding == MTLWindingCounterClockwise);
+    const BOOL ccw = (frontFacingWinding == MTLWindingCounterClockwise);
+    if (ccw != _ccwFront) { _ccwFront = ccw; _cullDirty = YES; }
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { (void)fillMode; }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
-    _depthStencil = static_cast<PhxMTLPluginDepthStencil *>(depthStencilState);
+    PhxMTLPluginDepthStencil *next = static_cast<PhxMTLPluginDepthStencil *>(depthStencilState);
+    if (next != _depthStencil) { _depthStencil = next; _dsDirty = YES; }
     if (_depthStencil) [_cb->_retainedObjects addObject:_depthStencil];
 }
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode { (void)depthClipMode; }
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp { (void)depthBias; (void)slopeScale; (void)clamp; }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
-    _blendColor[0] = r; _blendColor[1] = g; _blendColor[2] = b; _blendColor[3] = a;
+    if (_blendColor[0] != r || _blendColor[1] != g || _blendColor[2] != b || _blendColor[3] != a) {
+        _blendColor[0] = r; _blendColor[1] = g; _blendColor[2] = b; _blendColor[3] = a;
+        _blendColDirty = YES;
+    }
 }
 - (void)setStencilReferenceValue:(uint32_t)referenceValue {
-    _stencilRefFront = static_cast<uint8_t>(referenceValue & 0xFFu);
-    _stencilRefBack  = _stencilRefFront;
+    const uint8_t v = static_cast<uint8_t>(referenceValue & 0xFFu);
+    if (_stencilRefFront != v || _stencilRefBack != v) {
+        _stencilRefFront = v;
+        _stencilRefBack  = v;
+        _dsDirty = YES;
+    }
 }
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back {
-    _stencilRefFront = static_cast<uint8_t>(front & 0xFFu);
-    _stencilRefBack  = static_cast<uint8_t>(back & 0xFFu);
+    const uint8_t f = static_cast<uint8_t>(front & 0xFFu);
+    const uint8_t b = static_cast<uint8_t>(back & 0xFFu);
+    if (_stencilRefFront != f || _stencilRefBack != b) {
+        _stencilRefFront = f;
+        _stencilRefBack  = b;
+        _dsDirty = YES;
+    }
 }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset { (void)mode; (void)offset; }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings { (void)count; (void)viewMappings; }
@@ -1862,6 +1934,7 @@ struct PhxCmdOp {
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     if (index < 32) {
         PhxMTLPluginTexture *pt = static_cast<PhxMTLPluginTexture *>(texture);
+        if (_vsTex[index] != pt) _vsArgsDirty = YES;
         _vsTex[index] = pt;
         if (pt) {
             _vsTexMask |= (1u << index);
@@ -1879,7 +1952,9 @@ struct PhxCmdOp {
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     if (index < 16) {
-        _vsSamp[index] = static_cast<PhxMTLPluginSampler *>(sampler);
+        PhxMTLPluginSampler *ps = static_cast<PhxMTLPluginSampler *>(sampler);
+        if (_vsSamp[index] != ps) _vsArgsDirty = YES;
+        _vsSamp[index] = ps;
         if (sampler) {
             _vsSampMask |= (1u << index);
             [_cb->_retainedObjects addObject:sampler];
@@ -1916,14 +1991,19 @@ struct PhxCmdOp {
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index >= 32) return;
     PhxMTLPluginBuffer *b = static_cast<PhxMTLPluginBuffer *>(buffer);
+    const uint64_t newVa = b ? (b.gpuAddress + offset) : 0ull;
+    if (_vsBufVa[index] != newVa) _vsArgsDirty = YES;
     _vsBufBase[index] = b ? b.gpuAddress : 0ull;
-    _vsBufVa[index] = b ? (b.gpuAddress + offset) : 0ull;
+    _vsBufVa[index] = newVa;
     _vsBufSize[index] = b ? static_cast<uint32_t>(b.length > offset ? b.length - offset : 0) : 0u;
     if (b) { _vsBufMask |= (1u << index); [_cb->_retainedObjects addObject:b]; }
     else { _vsBufMask &= ~(1u << index); }
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index < 32 && _vsBufBase[index]) _vsBufVa[index] = _vsBufBase[index] + offset;
+    if (index < 32 && _vsBufBase[index]) {
+        const uint64_t newVa = _vsBufBase[index] + offset;
+        if (_vsBufVa[index] != newVa) { _vsBufVa[index] = newVa; _vsArgsDirty = YES; }
+    }
 }
 - (void)setVertexBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
@@ -1938,18 +2018,24 @@ struct PhxCmdOp {
     _vsBufVa[index] = va;
     _vsBufSize[index] = static_cast<uint32_t>(length);
     if (va) _vsBufMask |= (1u << index);
+    _vsArgsDirty = YES;
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index >= 32) return;
     PhxMTLPluginBuffer *b = static_cast<PhxMTLPluginBuffer *>(buffer);
+    const uint64_t newVa = b ? (b.gpuAddress + offset) : 0ull;
+    if (_fsBufVa[index] != newVa) _fsArgsDirty = YES;
     _fsBufBase[index] = b ? b.gpuAddress : 0ull;
-    _fsBufVa[index] = b ? (b.gpuAddress + offset) : 0ull;
+    _fsBufVa[index] = newVa;
     _fsBufSize[index] = b ? static_cast<uint32_t>(b.length > offset ? b.length - offset : 0) : 0u;
     if (b) { _fsBufMask |= (1u << index); [_cb->_retainedObjects addObject:b]; }
     else { _fsBufMask &= ~(1u << index); }
 }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index < 32 && _fsBufBase[index]) _fsBufVa[index] = _fsBufBase[index] + offset;
+    if (index < 32 && _fsBufBase[index]) {
+        const uint64_t newVa = _fsBufBase[index] + offset;
+        if (_fsBufVa[index] != newVa) { _fsBufVa[index] = newVa; _fsArgsDirty = YES; }
+    }
 }
 - (void)setFragmentBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
@@ -1964,10 +2050,12 @@ struct PhxCmdOp {
     _fsBufVa[index] = va;
     _fsBufSize[index] = static_cast<uint32_t>(length);
     if (va) _fsBufMask |= (1u << index);
+    _fsArgsDirty = YES;
 }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     if (index < 32) {
         PhxMTLPluginTexture *pt = static_cast<PhxMTLPluginTexture *>(texture);
+        if (_fsTex[index] != pt) _fsArgsDirty = YES;
         _fsTex[index] = pt;
         if (pt) {
             _fsTexMask |= (1u << index);
@@ -1985,7 +2073,9 @@ struct PhxCmdOp {
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     if (index < 16) {
-        _fsSamp[index] = static_cast<PhxMTLPluginSampler *>(sampler);
+        PhxMTLPluginSampler *ps = static_cast<PhxMTLPluginSampler *>(sampler);
+        if (_fsSamp[index] != ps) _fsArgsDirty = YES;
+        _fsSamp[index] = ps;
         if (sampler) {
             _fsSampMask |= (1u << index);
             [_cb->_retainedObjects addObject:sampler];
@@ -2109,6 +2199,7 @@ struct PhxCmdOp {
         if (_cb->_hasActivePass) [_cb finishActivePass];
         [_cb beginPassForRing:PHX_RING_GFX];
         _preambleEmitted = NO;
+        [self invalidateEmittedState];
     }
 
     const auto &vs = _pso->_vsCompiled;
@@ -2158,94 +2249,106 @@ struct PhxCmdOp {
                primaryRt ? (unsigned long)primaryRt->_pixelFormat : 0ul, W, H);
     }
 
-    void *vsArgCpu = nullptr;
-    uint64_t vsArgVa = [_cb allocScratchBytes:1536 align:256 cpuOut:&vsArgCpu];
-    if (!vsArgCpu) return;
-    uint32_t *vdw = static_cast<uint32_t *>(vsArgCpu);
-    std::memcpy(vdw, dev->_dummyArgTemplate, 1536);
-    for (uint32_t bm = _vsBufMask; bm; bm &= bm - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bm));
-        const uint64_t bva = _vsBufVa[i];
-        if (bva) {
-            vdw[i * 2 + 0] = static_cast<uint32_t>(bva);
-            vdw[i * 2 + 1] = static_cast<uint32_t>(bva >> 32);
+    uint64_t vsArgVa = _lastVsArgVa;
+    if (_vsArgsDirty || !vsArgVa) {
+        void *vsArgCpu = nullptr;
+        vsArgVa = [_cb allocScratchBytes:1536 align:256 cpuOut:&vsArgCpu];
+        if (!vsArgCpu) return;
+        uint32_t *vdw = static_cast<uint32_t *>(vsArgCpu);
+        std::memcpy(vdw, dev->_dummyArgTemplate, 1536);
+        for (uint32_t bm = _vsBufMask; bm; bm &= bm - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bm));
+            const uint64_t bva = _vsBufVa[i];
+            if (bva) {
+                vdw[i * 2 + 0] = static_cast<uint32_t>(bva);
+                vdw[i * 2 + 1] = static_cast<uint32_t>(bva >> 32);
+            }
         }
-    }
-    for (uint32_t tm = _vsTexMask; tm; tm &= tm - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(tm));
-        PhxMTLPluginTexture *vt = _vsTex[i];
-        if (vt && [vt baseGpuVa] && vt->_imgDesc[3] != 0) {
-            if (const uint32_t *desc = [_cb alignedImgDescForTexture:vt writable:NO])
-                std::memcpy(vdw + 64u + i * 8u, desc, 32);
+        for (uint32_t tm = _vsTexMask; tm; tm &= tm - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(tm));
+            PhxMTLPluginTexture *vt = _vsTex[i];
+            if (vt && [vt baseGpuVa] && vt->_imgDesc[3] != 0) {
+                if (const uint32_t *desc = [_cb alignedImgDescForTexture:vt writable:NO])
+                    std::memcpy(vdw + 64u + i * 8u, desc, 32);
+            }
         }
-    }
-    for (uint32_t sm = _vsSampMask; sm; sm &= sm - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
-        if (_vsSamp[i]) std::memcpy(vdw + 320u + i * 4u, _vsSamp[i]->_sampDesc, 16);
+        for (uint32_t sm = _vsSampMask; sm; sm &= sm - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
+            if (_vsSamp[i]) std::memcpy(vdw + 320u + i * 4u, _vsSamp[i]->_sampDesc, 16);
+        }
+        _lastVsArgVa = vsArgVa;
+        _vsArgsDirty = NO;
+        _lastVsUserDataValid = NO;
     }
 
-    void *fsArgCpu = nullptr;
-    uint64_t fsArgVa = [_cb allocScratchBytes:1664 align:256 cpuOut:&fsArgCpu];
-    if (!fsArgCpu) return;
-    uint32_t *fdw = static_cast<uint32_t *>(fsArgCpu);
-    std::memcpy(fdw, dev->_dummyArgTemplate, 1664);
-    for (uint32_t bm = _fsBufMask; bm; bm &= bm - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bm));
-        const uint64_t bva = _fsBufVa[i];
-        if (bva) {
-            fdw[i * 2 + 0] = static_cast<uint32_t>(bva);
-            fdw[i * 2 + 1] = static_cast<uint32_t>(bva >> 32);
+    uint64_t fsArgVa = _lastFsArgVa;
+    if (_fsArgsDirty || !fsArgVa) {
+        void *fsArgCpu = nullptr;
+        fsArgVa = [_cb allocScratchBytes:1664 align:256 cpuOut:&fsArgCpu];
+        if (!fsArgCpu) return;
+        uint32_t *fdw = static_cast<uint32_t *>(fsArgCpu);
+        std::memcpy(fdw, dev->_dummyArgTemplate, 1664);
+        for (uint32_t bm = _fsBufMask; bm; bm &= bm - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bm));
+            const uint64_t bva = _fsBufVa[i];
+            if (bva) {
+                fdw[i * 2 + 0] = static_cast<uint32_t>(bva);
+                fdw[i * 2 + 1] = static_cast<uint32_t>(bva >> 32);
+            }
         }
-    }
-    for (uint32_t tm = _fsTexMask; tm; tm &= tm - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(tm));
-        PhxMTLPluginTexture *ft = _fsTex[i];
-        if (ft && [ft baseGpuVa] && ft->_imgDesc[3] != 0) {
-            bool usedActiveRtStage = false;
+        for (uint32_t tm = _fsTexMask; tm; tm &= tm - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(tm));
+            PhxMTLPluginTexture *ft = _fsTex[i];
+            if (ft && [ft baseGpuVa] && ft->_imgDesc[3] != 0) {
+                bool usedActiveRtStage = false;
+                for (uint32_t m = 0; m < 4u; m++) {
+                    if (_colorTarget[m] && _cbStagingBo[m] && _rtLevel[m] == 0 && _rtSlice[m] == 0 &&
+                        ft->_mipmapLevelCount <= 1 &&
+                        (ft == _colorTarget[m] ||
+                         ([ft baseGpuVa] == [_colorTarget[m] baseGpuVa] &&
+                          ft->_width == _colorTarget[m]->_width &&
+                          ft->_height == _colorTarget[m]->_height))) {
+                        uint32_t stgDesc[8];
+                        const uint32_t mW = _rtWidth[m] ?: static_cast<uint32_t>(_colorTarget[m]->_width);
+                        const uint32_t mH = _rtHeight[m] ?: static_cast<uint32_t>(_colorTarget[m]->_height);
+                        phxFillLinearImgDesc(stgDesc, _cbStagingBo[m].gpuAddress, mW, mH,
+                                             _cbStagingPitchPx[m], ft->_fmtInfo);
+                        std::memcpy(fdw + 64u + i * 8u, stgDesc, 32);
+                        usedActiveRtStage = true;
+                        break;
+                    }
+                }
+                if (!usedActiveRtStage) {
+                    if (const uint32_t *desc = [_cb alignedImgDescForTexture:ft writable:NO])
+                        std::memcpy(fdw + 64u + i * 8u, desc, 32);
+                }
+            }
+        }
+        for (uint32_t sm = _fsSampMask; sm; sm &= sm - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
+            if (_fsSamp[i]) std::memcpy(fdw + 320u + i * 4u, _fsSamp[i]->_sampDesc, 16);
+        }
+        // Bind dedicated [[color(0..3)]] framebuffer fetch descriptors at byte offset 1536..1663 (fdw[384..415])
+        if (ps.colorInputMask != 0u) {
             for (uint32_t m = 0; m < 4u; m++) {
-                if (_colorTarget[m] && _cbStagingBo[m] && _rtLevel[m] == 0 && _rtSlice[m] == 0 &&
-                    ft->_mipmapLevelCount <= 1 &&
-                    (ft == _colorTarget[m] ||
-                     ([ft baseGpuVa] == [_colorTarget[m] baseGpuVa] &&
-                      ft->_width == _colorTarget[m]->_width &&
-                      ft->_height == _colorTarget[m]->_height))) {
-                    uint32_t stgDesc[8];
+                if (_colorTarget[m]) {
                     const uint32_t mW = _rtWidth[m] ?: static_cast<uint32_t>(_colorTarget[m]->_width);
                     const uint32_t mH = _rtHeight[m] ?: static_cast<uint32_t>(_colorTarget[m]->_height);
-                    phxFillLinearImgDesc(stgDesc, _cbStagingBo[m].gpuAddress, mW, mH,
-                                         _cbStagingPitchPx[m], ft->_fmtInfo);
-                    std::memcpy(fdw + 64u + i * 8u, stgDesc, 32);
-                    usedActiveRtStage = true;
-                    break;
-                }
-            }
-            if (!usedActiveRtStage) {
-                if (const uint32_t *desc = [_cb alignedImgDescForTexture:ft writable:NO])
-                    std::memcpy(fdw + 64u + i * 8u, desc, 32);
-            }
-        }
-    }
-    for (uint32_t sm = _fsSampMask; sm; sm &= sm - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
-        if (_fsSamp[i]) std::memcpy(fdw + 320u + i * 4u, _fsSamp[i]->_sampDesc, 16);
-    }
-    // Bind dedicated [[color(0..3)]] framebuffer fetch descriptors at byte offset 1536..1663 (fdw[384..415])
-    if (ps.colorInputMask != 0u) {
-        for (uint32_t m = 0; m < 4u; m++) {
-            if (_colorTarget[m]) {
-                const uint32_t mW = _rtWidth[m] ?: static_cast<uint32_t>(_colorTarget[m]->_width);
-                const uint32_t mH = _rtHeight[m] ?: static_cast<uint32_t>(_colorTarget[m]->_height);
-                const uint32_t mPitch = _cbStagingBo[m] ? _cbStagingPitchPx[m]
-                                                        : (_rtPitchPx[m] ?: static_cast<uint32_t>(_colorTarget[m]->_pitchPixels));
-                const uint64_t mVa = _cbStagingBo[m] ? _cbStagingBo[m].gpuAddress
-                                                     : (_rtGpuVa[m] ?: [_colorTarget[m] baseGpuVa]);
-                if (mVa != 0 && mW > 0 && mH > 0) {
-                    uint32_t fbDesc[8];
-                    phxFillLinearImgDesc(fbDesc, mVa, mW, mH, mPitch, _colorTarget[m]->_fmtInfo);
-                    std::memcpy(fdw + 384u + m * 8u, fbDesc, 32);
+                    const uint32_t mPitch = _cbStagingBo[m] ? _cbStagingPitchPx[m]
+                                                            : (_rtPitchPx[m] ?: static_cast<uint32_t>(_colorTarget[m]->_pitchPixels));
+                    const uint64_t mVa = _cbStagingBo[m] ? _cbStagingBo[m].gpuAddress
+                                                         : (_rtGpuVa[m] ?: [_colorTarget[m] baseGpuVa]);
+                    if (mVa != 0 && mW > 0 && mH > 0) {
+                        uint32_t fbDesc[8];
+                        phxFillLinearImgDesc(fbDesc, mVa, mW, mH, mPitch, _colorTarget[m]->_fmtInfo);
+                        std::memcpy(fdw + 384u + m * 8u, fbDesc, 32);
+                    }
                 }
             }
         }
+        _lastFsArgVa = fsArgVa;
+        _fsArgsDirty = NO;
+        _lastFsUserDataValid = NO;
     }
 
     // Re-verify active GFX pass in case alignedImgDescForTexture: flushed before a deferred CPU upload
@@ -2254,6 +2357,20 @@ struct PhxCmdOp {
         if (_cb->_hasActivePass) [_cb finishActivePass];
         [_cb beginPassForRing:PHX_RING_GFX];
         _preambleEmitted = NO;
+        _rtStateEmitted = NO;
+        _emittedPso = nil;
+        _emittedScratchBytes = 0u;
+        _vpDirty = YES;
+        _scDirty = YES;
+        _blendColDirty = YES;
+        _cullDirty = YES;
+        _dsDirty = YES;
+        _lastIdxResetVal = 0u;
+        _lastPrim = 0xFFFFFFFFu;
+        _lastIdxType = 0xFFFFFFFFu;
+        _lastInstCount = 0u;
+        _lastVsUserDataValid = NO;
+        _lastFsUserDataValid = NO;
     } else if (_cb->_ibGfxPreambleDone && !_preambleEmitted) {
         _preambleEmitted = YES;
         _lastGsOutPrim = _cb->_ibLastGsOutPrim;
@@ -2389,7 +2506,16 @@ struct PhxCmdOp {
             ib += preN;
         }
 
-        emitCtx(R_028000_DB_RENDER_CONTROL, 0u);
+        emitCtx(R_028000_DB_RENDER_CONTROL,
+                S_028000_DEPTH_COMPRESS_DISABLE(1) | S_028000_STENCIL_COMPRESS_DISABLE(1));
+        emitCtx(R_028ABC_DB_HTILE_SURFACE, 0u);
+        emitCtx(R_028014_DB_HTILE_DATA_BASE, 0u);
+        emitCtx(R_028078_DB_HTILE_DATA_BASE_HI, 0u);
+        emitCtx(R_028804_DB_EQAA, 0x00130000u);
+        emitCtx(R_02800C_DB_RENDER_OVERRIDE, 0x00010000u);
+        emitCtx(R_028010_DB_RENDER_OVERRIDE2, 0x08000000u);
+        emitCtx(R_028B70_DB_ALPHA_TO_MASK, 0x00018700u);
+        emitCtx(R_028710_SPI_SHADER_Z_FORMAT, 0u);
         emitCtx(R_028408_VGT_INDX_OFFSET, 0u);
         emitCtx(R_028230_PA_SC_EDGERULE, 0xAAAAAAAAu);
         emitCtx(R_028838_PA_CL_NGG_CNTL, S_028838_INDEX_BUF_EDGE_FLAG_ENA(0) | S_028838_VERTEX_REUSE_DEPTH(30));
@@ -2404,6 +2530,29 @@ struct PhxCmdOp {
         emitCtx(R_028200_PA_SC_WINDOW_OFFSET, 0u);
         emitCtx(R_02820C_PA_SC_CLIPRECT_RULE, 0x0000FFFFu);
         emitCtx(R_028234_PA_SU_HARDWARE_SCREEN_OFFSET, 0u);
+        emitCtx(R_028818_PA_CL_VTE_CNTL, S_028818_VPORT_X_SCALE_ENA(1) | S_028818_VPORT_X_OFFSET_ENA(1) |
+                                         S_028818_VPORT_Y_SCALE_ENA(1) | S_028818_VPORT_Y_OFFSET_ENA(1) |
+                                         S_028818_VPORT_Z_SCALE_ENA(1) | S_028818_VPORT_Z_OFFSET_ENA(1) |
+                                         S_028818_VTX_W0_FMT(1));
+        emitCtx(R_028810_PA_CL_CLIP_CNTL, S_028810_DX_CLIP_SPACE_DEF(1) | S_028810_DX_RASTERIZATION_KILL(0) |
+                                          S_028810_DX_LINEAR_ATTR_CLIP_ENA(1));
+        emitCtx(R_028A00_PA_SU_POINT_SIZE, 0x00080008u);
+        emitCtx(R_028BDC_PA_SC_LINE_CNTL, 0u);
+        emitCtx(R_028BE0_PA_SC_AA_CONFIG, 0u);
+        emitCtx2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        emitCtx(R_028A48_PA_SC_MODE_CNTL_0, 0x00000022u);
+        emitCtx(R_028A4C_PA_SC_MODE_CNTL_1, 0x760201BCu);
+        emitCtx(R_028A84_VGT_PRIMITIVEID_EN, 0u);
+        emitCtx(R_028B90_VGT_GS_INSTANCE_CNT, S_028B90_CNT(1));
+        emitCtx2(R_028708_SPI_SHADER_IDX_FORMAT, S_028708_IDX0_EXPORT_FORMAT(V_028708_SPI_SHADER_1COMP),
+                                                 S_02870C_POS0_EXPORT_FORMAT(V_02870C_SPI_SHADER_4COMP));
+        emitCtx(R_02881C_PA_CL_VS_OUT_CNTL, 0u);
+        emitCtx(R_0287FC_GE_MAX_OUTPUT_PER_SUBGROUP, S_0287FC_MAX_VERTS_PER_SUBGROUP(128));
+        emitCtx(R_028B4C_GE_NGG_SUBGRP_CNTL, S_028B4C_PRIM_AMP_FACTOR(1));
+        emitCtx(R_028B54_VGT_SHADER_STAGES_EN, S_028B54_ES_EN(V_028B54_ES_STAGE_REAL) |
+                                               S_028B54_PRIMGEN_EN(1) | S_028B54_PRIMGEN_PASSTHRU_EN(1) |
+                                               S_028B54_GS_W32_EN(1) | S_028B54_MAX_PRIMGRP_IN_WAVE(2));
+        emitCtx(R_0286E0_SPI_BARYC_CNTL, 0u);
         // Disable GFX11 PBB (Primitive Batch Binning) using exact Mesa RADV radv_get_disabled_binning_state.
         emitCtx(R_028C44_PA_SC_BINNER_CNTL_0,
                 S_028C44_BINNING_MODE(V_028C44_BINNING_DISABLED) |
@@ -2469,290 +2618,305 @@ struct PhxCmdOp {
         }
     }
 
-    // 3. Color buffers 0..3 (MRT0..MRT3 — linear 2D scanout / textures, 256B-aligned base & pitch!)
-    const uint32_t spiColFmt = ps.spiShaderColFormat;
-    uint32_t sxDown = 0u, sxEps = 0u, sxCtrl = 0u;
-    uint32_t cbTargetMask = 0u;
-    uint32_t cbShaderMask = 0u;
-    for (uint32_t m = 0; m < 4u; m++) {
-        if (_colorTarget[m]) {
-            const PhxFormatInfo &fi = _colorTarget[m]->_fmtInfo;
-            const uint32_t mW = _rtWidth[m] ?: static_cast<uint32_t>(_colorTarget[m]->_width);
-            const uint32_t mH = _rtHeight[m] ?: static_cast<uint32_t>(_colorTarget[m]->_height);
-            const uint32_t pitch = _cbStagingBo[m] ? _cbStagingPitchPx[m]
-                                                   : (_rtPitchPx[m] ?: static_cast<uint32_t>(_colorTarget[m]->_pitchPixels));
-            const uint64_t cbVa  = _cbStagingBo[m] ? _cbStagingBo[m].gpuAddress
-                                                   : (_rtGpuVa[m] ?: [_colorTarget[m] baseGpuVa]);
-            if (mW > 0 && mH > 0 && pitch >= mW && fi.cbFormat != 0 && cbVa != 0 &&
-                (cbVa & 0xFFu) == 0 && ((pitch * fi.bytesPerPixel) & 0xFFu) == 0) {
-                const bool isNormOrSrgb = (fi.cbNumberType == V_028C70_NUMBER_UNORM ||
-                                           fi.cbNumberType == V_028C70_NUMBER_SNORM ||
-                                           fi.cbNumberType == V_028C70_NUMBER_SRGB);
-                const bool isInt = (fi.cbNumberType == V_028C70_NUMBER_UINT || fi.cbNumberType == V_028C70_NUMBER_SINT);
-                const uint32_t cbInfo = S_028C70_FORMAT_GFX11(fi.cbFormat) |
-                                        S_028C70_NUMBER_TYPE(fi.cbNumberType) |
-                                        S_028C70_COMP_SWAP(fi.cbCompSwap) |
-                                        S_028C70_BLEND_CLAMP(isNormOrSrgb ? 1u : 0u) |
-                                        S_028C70_ROUND_MODE(isNormOrSrgb ? 0u : 1u) |
-                                        S_028C70_SIMPLE_FLOAT(1) |
-                                        S_028C70_BLEND_BYPASS((isInt || !_pso->_blendEnabled[m]) ? 1u : 0u);
-                const uint32_t cbAttrib = S_028C74_NUM_FRAGMENTS_GFX11(0);
-                const uint32_t baseOff = m * 0x3Cu;
-                emitCtx(R_028C60_CB_COLOR0_BASE + baseOff, static_cast<uint32_t>(cbVa >> 8));
-                emitCtx(R_028E40_CB_COLOR0_BASE_EXT + m * 4u, static_cast<uint32_t>(cbVa >> 40));
-                emitCtx(R_028C6C_CB_COLOR0_VIEW + baseOff, 0u);
-                emitCtx(R_028C70_CB_COLOR0_INFO + baseOff, cbInfo);
-                emitCtx(R_028C74_CB_COLOR0_ATTRIB + baseOff, cbAttrib);
-                emitCtx(R_028C78_CB_COLOR0_DCC_CONTROL + baseOff, 0u);
-                emitCtx(R_028C94_CB_COLOR0_DCC_BASE + baseOff, 0u);
-                emitCtx(R_028EA0_CB_COLOR0_DCC_BASE_EXT + m * 4u, 0u);
-                emitCtx(R_028EC0_CB_COLOR0_ATTRIB2 + m * 4u,
-                        S_028EC0_MIP0_WIDTH(pitch - 1u) | S_028EC0_MIP0_HEIGHT(mH - 1u) | S_028EC0_MAX_MIP(0));
-                emitCtx(R_028EE0_CB_COLOR0_ATTRIB3 + m * 4u,
-                        S_028EE0_MIP0_DEPTH(0) | S_028EE0_RESOURCE_TYPE(1) |
-                        S_028EE0_COLOR_SW_MODE(0) | S_028EE0_RESOURCE_LEVEL(1));
+    // 3. Per-Render-Pass Target & Depth/Stencil Surface State (emitted ONCE per encoder / IB!)
+    const bool hasZ = (_depthTarget != nil && _depthTarget->_dbZAlignedVa != 0);
+    const bool hasS = (_stencilTarget != nil && _stencilTarget->_dbStAlignedVa != 0);
+    if (!_rtStateEmitted) {
+        for (uint32_t m = 0; m < 4u; m++) {
+            _rtValid[m] = NO;
+            _rtCbInfoBase[m] = 0u;
+            _rtCbAttrib[m] = 0u;
+            if (_colorTarget[m]) {
+                const PhxFormatInfo &fi = _colorTarget[m]->_fmtInfo;
+                const uint32_t mW = _rtWidth[m] ?: static_cast<uint32_t>(_colorTarget[m]->_width);
+                const uint32_t mH = _rtHeight[m] ?: static_cast<uint32_t>(_colorTarget[m]->_height);
+                const uint32_t pitch = _cbStagingBo[m] ? _cbStagingPitchPx[m]
+                                                       : (_rtPitchPx[m] ?: static_cast<uint32_t>(_colorTarget[m]->_pitchPixels));
+                const uint64_t cbVa  = _cbStagingBo[m] ? _cbStagingBo[m].gpuAddress
+                                                       : (_rtGpuVa[m] ?: [_colorTarget[m] baseGpuVa]);
+                if (mW > 0 && mH > 0 && pitch >= mW && fi.cbFormat != 0 && cbVa != 0 &&
+                    (cbVa & 0xFFu) == 0 && ((pitch * fi.bytesPerPixel) & 0xFFu) == 0) {
+                    const bool isNormOrSrgb = (fi.cbNumberType == V_028C70_NUMBER_UNORM ||
+                                               fi.cbNumberType == V_028C70_NUMBER_SNORM ||
+                                               fi.cbNumberType == V_028C70_NUMBER_SRGB);
+                    const uint32_t cbInfoBase = S_028C70_FORMAT_GFX11(fi.cbFormat) |
+                                                S_028C70_NUMBER_TYPE(fi.cbNumberType) |
+                                                S_028C70_COMP_SWAP(fi.cbCompSwap) |
+                                                S_028C70_BLEND_CLAMP(isNormOrSrgb ? 1u : 0u) |
+                                                S_028C70_ROUND_MODE(isNormOrSrgb ? 0u : 1u) |
+                                                S_028C70_SIMPLE_FLOAT(1);
+                    const uint32_t cbAttrib = S_028C74_NUM_FRAGMENTS_GFX11(0);
+                    const uint32_t baseOff = m * 0x3Cu;
+                    emitCtx(R_028C60_CB_COLOR0_BASE + baseOff, static_cast<uint32_t>(cbVa >> 8));
+                    emitCtx(R_028E40_CB_COLOR0_BASE_EXT + m * 4u, static_cast<uint32_t>(cbVa >> 40));
+                    emitCtx(R_028C6C_CB_COLOR0_VIEW + baseOff, 0u);
+                    emitCtx(R_028C74_CB_COLOR0_ATTRIB + baseOff, cbAttrib);
+                    emitCtx(R_028C78_CB_COLOR0_DCC_CONTROL + baseOff, 0u);
+                    emitCtx(R_028C94_CB_COLOR0_DCC_BASE + baseOff, 0u);
+                    emitCtx(R_028EA0_CB_COLOR0_DCC_BASE_EXT + m * 4u, 0u);
+                    emitCtx(R_028EC0_CB_COLOR0_ATTRIB2 + m * 4u,
+                            S_028EC0_MIP0_WIDTH(pitch - 1u) | S_028EC0_MIP0_HEIGHT(mH - 1u) | S_028EC0_MAX_MIP(0));
+                    emitCtx(R_028EE0_CB_COLOR0_ATTRIB3 + m * 4u,
+                            S_028EE0_MIP0_DEPTH(0) | S_028EE0_RESOURCE_TYPE(1) |
+                            S_028EE0_COLOR_SW_MODE(0) | S_028EE0_RESOURCE_LEVEL(1));
+                    _rtValid[m] = YES;
+                    _rtCbInfoBase[m] = cbInfoBase;
+                    _rtCbAttrib[m] = cbAttrib;
+                }
+            }
+        }
+        if (hasZ || hasS) {
+            const uint32_t dbW = hasZ ? _depthTarget->_dbPaddedW : _stencilTarget->_dbPaddedW;
+            const uint32_t dbH = hasZ ? _depthTarget->_dbPaddedH : _stencilTarget->_dbPaddedH;
+            emitCtx(R_028008_DB_DEPTH_VIEW, 0u);
+            emitCtx(R_02801C_DB_DEPTH_SIZE_XY, S_02801C_X_MAX(dbW - 1u) | S_02801C_Y_MAX(dbH - 1u));
+        }
+        if (hasZ) {
+            const uint32_t zFmt = (_depthTarget->_pixelFormat == MTLPixelFormatDepth16Unorm)
+                                      ? V_028040_Z_16 : V_028040_Z_32_FLOAT;
+            const uint64_t zVa = _depthTarget->_dbZAlignedVa;
+            emitCtx(R_028040_DB_Z_INFO,
+                    S_028040_FORMAT(zFmt) | S_028040_SW_MODE(24u) | S_028040_ITERATE_256(1) | S_028040_ZRANGE_PRECISION(1));
+            emitCtx(R_028048_DB_Z_READ_BASE, static_cast<uint32_t>(zVa >> 8));
+            emitCtx(R_028068_DB_Z_READ_BASE_HI, static_cast<uint32_t>(zVa >> 40));
+            emitCtx(R_028050_DB_Z_WRITE_BASE, static_cast<uint32_t>(zVa >> 8));
+            emitCtx(R_028070_DB_Z_WRITE_BASE_HI, static_cast<uint32_t>(zVa >> 40));
+        } else {
+            emitCtx(R_028040_DB_Z_INFO, 0u);
+        }
+        if (hasS) {
+            const uint64_t sVa = _stencilTarget->_dbStAlignedVa;
+            emitCtx(R_028044_DB_STENCIL_INFO,
+                    S_028044_FORMAT(V_028044_STENCIL_8) | S_028044_SW_MODE(24u) | S_028044_ITERATE_256(1));
+            emitCtx(R_02804C_DB_STENCIL_READ_BASE, static_cast<uint32_t>(sVa >> 8));
+            emitCtx(R_02806C_DB_STENCIL_READ_BASE_HI, static_cast<uint32_t>(sVa >> 40));
+            emitCtx(R_028054_DB_STENCIL_WRITE_BASE, static_cast<uint32_t>(sVa >> 8));
+            emitCtx(R_028074_DB_STENCIL_WRITE_BASE_HI, static_cast<uint32_t>(sVa >> 40));
+        } else {
+            emitCtx(R_028044_DB_STENCIL_INFO, 0u);
+        }
+        emitCtx2(R_028030_PA_SC_SCREEN_SCISSOR_TL, 0u, S_028034_BR_X(W) | S_028034_BR_Y(H));
+        emitCtx2(R_028204_PA_SC_WINDOW_SCISSOR_TL, 0u, S_028208_BR_X(W) | S_028208_BR_Y(H));
+        _rtStateEmitted = YES;
+        _emittedPso = nil;
+    }
 
+    // 4. Per-PSO State: Color Blend/Format + GFX11 NGG VS & PS Shaders (emitted ONLY when PSO changes!)
+    if (_pso != _emittedPso) {
+        const uint32_t spiColFmt = ps.spiShaderColFormat;
+        uint32_t sxDown = 0u, sxEps = 0u, sxCtrl = 0u;
+        uint32_t cbTargetMask = 0u;
+        uint32_t cbShaderMask = 0u;
+        for (uint32_t m = 0; m < 4u; m++) {
+            if (_rtValid[m]) {
+                const PhxFormatInfo &fi = _colorTarget[m]->_fmtInfo;
+                const bool isInt = (fi.cbNumberType == V_028C70_NUMBER_UINT || fi.cbNumberType == V_028C70_NUMBER_SINT);
+                const uint32_t cbInfo = _rtCbInfoBase[m] |
+                                        S_028C70_BLEND_BYPASS((isInt || !_pso->_blendEnabled[m]) ? 1u : 0u);
+                emitCtx(R_028C70_CB_COLOR0_INFO + m * 0x3Cu, cbInfo);
                 const uint32_t rawWm = _pso->_hasColorAtt[m] ? (_pso->_writeMask[m] & 0xFu) : 0xFu;
                 if (ps.colorOutputMask & (1u << m)) {
                     cbShaderMask |= (0xFu << (m * 4u));
                     cbTargetMask |= (rawWm << (m * 4u));
-                    ac_set_sx_downconvert_state_for_mrt(GFX11, false, cbInfo, cbAttrib, spiColFmt,
+                    ac_set_sx_downconvert_state_for_mrt(GFX11, false, cbInfo, _rtCbAttrib[m], spiColFmt,
                                                         cbTargetMask, m, &sxDown, &sxEps, &sxCtrl, &cbTargetMask);
                 } else if (((spiColFmt >> (m * 4u)) & 0xFu) != 0u) {
                     cbShaderMask |= (0x1u << (m * 4u));
                     ac_set_sx_downconvert_state_for_mrt(GFX11, true, 0u, 0u, spiColFmt,
                                                         cbTargetMask, m, &sxDown, &sxEps, &sxCtrl, &cbTargetMask);
                 }
-                continue;
+            } else {
+                emitCtx(R_028C70_CB_COLOR0_INFO + m * 0x3Cu, 0u);
+                if (((spiColFmt >> (m * 4u)) & 0xFu) != 0u) {
+                    cbShaderMask |= (0x1u << (m * 4u));
+                    ac_set_sx_downconvert_state_for_mrt(GFX11, true, 0u, 0u, spiColFmt,
+                                                        cbTargetMask, m, &sxDown, &sxEps, &sxCtrl, &cbTargetMask);
+                }
             }
         }
-        emitCtx(R_028C70_CB_COLOR0_INFO + m * 0x3Cu, 0u);
-        if (((spiColFmt >> (m * 4u)) & 0xFu) != 0u) {
-            cbShaderMask |= (0x1u << (m * 4u));
-            ac_set_sx_downconvert_state_for_mrt(GFX11, true, 0u, 0u, spiColFmt,
-                                                cbTargetMask, m, &sxDown, &sxEps, &sxCtrl, &cbTargetMask);
+        emitCtx(R_028754_SX_PS_DOWNCONVERT, sxDown);
+        emitCtx(R_028758_SX_BLEND_OPT_EPSILON, sxEps);
+        emitCtx(R_02875C_SX_BLEND_OPT_CONTROL, sxCtrl);
+        bool anyBlendEn = false;
+        for (uint32_t i = 0; i < 4; i++) {
+            const bool blEn = (_pso->_blendEnabled[i] != NO);
+            if (blEn) anyBlendEn = true;
+            const uint32_t sxOpt = blEn
+                ? (S_028760_COLOR_COMB_FCN(V_028760_OPT_COMB_NONE) | S_028760_ALPHA_COMB_FCN(V_028760_OPT_COMB_NONE))
+                : (S_028760_COLOR_COMB_FCN(V_028760_OPT_COMB_BLEND_DISABLED) | S_028760_ALPHA_COMB_FCN(V_028760_OPT_COMB_BLEND_DISABLED));
+            emitCtx(R_028760_SX_MRT0_BLEND_OPT + i * 4u, sxOpt);
+            emitCtx(R_028780_CB_BLEND0_CONTROL + i * 4u, _pso->_cbBlendControl[i]);
+        }
+        emitCtx(R_028808_CB_COLOR_CONTROL, S_028808_MODE(cbTargetMask ? V_028808_CB_NORMAL : V_028808_CB_DISABLE) |
+                                           S_028808_DISABLE_DUAL_QUAD(anyBlendEn ? 1u : 0u) |
+                                           S_028808_ROP3(0xCCu));
+        emitCtx(R_028238_CB_TARGET_MASK, cbTargetMask);
+        emitCtx(R_02823C_CB_SHADER_MASK, cbShaderMask ? cbShaderMask : 0xFu);
+
+        const uint64_t vsVa = _pso->_vsCodeBo.gpuAddress;
+        emitSh2(R_00B320_SPI_SHADER_PGM_LO_ES, static_cast<uint32_t>(vsVa >> 8), static_cast<uint32_t>(vsVa >> 40));
+        emitSh2(R_00B228_SPI_SHADER_PGM_RSRC1_GS, vs.rsrc1, vs.rsrc2);
+        emitSh(R_00B204_SPI_SHADER_PGM_RSRC4_GS, S_00B204_CU_EN_GFX11(0u) | S_00B204_SPI_SHADER_LATE_ALLOC_GS_GFX10(63u) |
+                                                  S_00B204_INST_PREF_SIZE(vs.rsrc3 & 0xFu));
+
+        const uint32_t nParams = vs.numParamExports;
+        emitCtx(R_0286C4_SPI_VS_OUT_CONFIG, S_0286C4_VS_EXPORT_COUNT(nParams ? nParams - 1u : 0u) |
+                                            S_0286C4_NO_PC_EXPORT(nParams == 0 ? 1u : 0u));
+
+        const uint64_t psVa = _pso->_psCodeBo.gpuAddress;
+        emitSh2(R_00B020_SPI_SHADER_PGM_LO_PS, static_cast<uint32_t>(psVa >> 8), static_cast<uint32_t>(psVa >> 40));
+        emitSh2(R_00B028_SPI_SHADER_PGM_RSRC1_PS, ps.rsrc1, ps.rsrc2);
+        emitSh(R_00B004_SPI_SHADER_PGM_RSRC4_PS, S_00B004_CU_EN(0u) | S_00B004_INST_PREF_SIZE((ps.rsrc3 >> 16) & 0xFu));
+
+        const uint32_t needScratch = std::max(vs.scratchBytesPerWave, ps.scratchBytesPerWave);
+        if (needScratch > _emittedScratchBytes) {
+            uint32_t waveBytes = 0;
+            const uint64_t scrVa = [dev ensureHwScratchBytesPerWave:needScratch waveBytesOut:&waveBytes];
+            if (scrVa && waveBytes) {
+                const uint32_t tmpring = S_0286E8_WAVES(384u) | S_0286E8_WAVESIZE(waveBytes >> 8);
+                emitCtx(R_0286E8_SPI_TMPRING_SIZE, tmpring);
+                emitCtx(R_0286E8_SPI_TMPRING_SIZE + 4u, static_cast<uint32_t>(scrVa >> 8));
+                emitCtx(R_0286E8_SPI_TMPRING_SIZE + 8u, static_cast<uint32_t>(scrVa >> 40));
+                _emittedScratchBytes = waveBytes;
+            }
+        }
+
+        emitCtx(R_028714_SPI_SHADER_COL_FORMAT, spiColFmt);
+        emitCtx(R_0286CC_SPI_PS_INPUT_ENA, ps.spiPsInputEna);
+        emitCtx(R_0286D0_SPI_PS_INPUT_ADDR, ps.spiPsInputAddr);
+        const uint32_t psNumInterp = ps.numParamInputs;
+        emitCtx(R_0286D8_SPI_PS_IN_CONTROL, S_0286D8_NUM_INTERP(psNumInterp) | S_0286D8_PS_W32_EN(1));
+        emitCtx(R_02880C_DB_SHADER_CONTROL,
+                S_02880C_Z_ORDER(V_02880C_EARLY_Z_THEN_LATE_Z) |
+                S_02880C_KILL_ENABLE(ps.usesDiscard ? 1u : 0u));
+        for (uint32_t i = 0; i < psNumInterp; i++) {
+            const uint32_t cntl = (i < nParams) ? S_028644_OFFSET(i)
+                                                : (S_028644_OFFSET(0x20u) | S_028644_DEFAULT_VAL(0u));
+            emitCtx(R_028644_SPI_PS_INPUT_CNTL_0 + i * 4u, cntl);
+        }
+        _emittedPso = _pso;
+    }
+
+    // 5. Dynamic Render State (emitted ONLY when dirty -> ZERO context rolls on repeated draws!)
+    if (_blendColDirty) {
+        emitCtx(R_028414_CB_BLEND_RED,   f2u(_blendColor[0]));
+        emitCtx(R_028418_CB_BLEND_GREEN, f2u(_blendColor[1]));
+        emitCtx(R_02841C_CB_BLEND_BLUE,  f2u(_blendColor[2]));
+        emitCtx(R_028420_CB_BLEND_ALPHA, f2u(_blendColor[3]));
+        _blendColDirty = NO;
+    }
+    if (_dsDirty) {
+        const bool dssDepthTest  = hasZ && _depthStencil &&
+                                   (_depthStencil->_depthWrite || _depthStencil->_depthCompare != MTLCompareFunctionAlways);
+        const bool dssDepthWrite = hasZ && _depthStencil && _depthStencil->_depthWrite;
+        const bool dssStencilEn  = hasS && _depthStencil && _depthStencil->_hasStencil;
+        const uint32_t zFunc = dssDepthTest ? mtlCompareToGfx11(_depthStencil->_depthCompare) : 7u;
+        const uint32_t sFuncF = dssStencilEn ? _depthStencil->_frontCompare : 7u;
+        const uint32_t sFuncB = dssStencilEn ? _depthStencil->_backCompare : 7u;
+        emitCtx(R_028800_DB_DEPTH_CONTROL,
+                S_028800_STENCIL_ENABLE(dssStencilEn ? 1u : 0u) |
+                S_028800_Z_ENABLE(dssDepthTest ? 1u : 0u) |
+                S_028800_Z_WRITE_ENABLE(dssDepthWrite ? 1u : 0u) |
+                ((zFunc & 7u) << 4) |
+                (dssStencilEn ? (1u << 7) : 0u) |
+                ((sFuncF & 7u) << 8) |
+                ((sFuncB & 7u) << 20));
+        if (dssStencilEn) {
+            emitCtx(R_02842C_DB_STENCIL_CONTROL,
+                    S_02842C_STENCILFAIL(_depthStencil->_frontFail) |
+                    S_02842C_STENCILZPASS(_depthStencil->_frontPass) |
+                    S_02842C_STENCILZFAIL(_depthStencil->_frontDepthFail) |
+                    S_02842C_STENCILFAIL_BF(_depthStencil->_backFail) |
+                    S_02842C_STENCILZPASS_BF(_depthStencil->_backPass) |
+                    S_02842C_STENCILZFAIL_BF(_depthStencil->_backDepthFail));
+            emitCtx(R_028430_DB_STENCILREFMASK,
+                    S_028430_STENCILTESTVAL(_stencilRefFront) |
+                    S_028430_STENCILMASK(_depthStencil->_frontReadMask) |
+                    S_028430_STENCILWRITEMASK(_depthStencil->_frontWriteMask) |
+                    S_028430_STENCILOPVAL(1u));
+            emitCtx(R_028434_DB_STENCILREFMASK_BF,
+                    S_028434_STENCILTESTVAL_BF(_stencilRefBack) |
+                    S_028434_STENCILMASK_BF(_depthStencil->_backReadMask) |
+                    S_028434_STENCILWRITEMASK_BF(_depthStencil->_backWriteMask) |
+                    S_028434_STENCILOPVAL_BF(1u));
+        } else {
+            emitCtx(R_02842C_DB_STENCIL_CONTROL, 0u);
+        }
+        _dsDirty = NO;
+    }
+    if (_scDirty) {
+        uint32_t scX0 = _hasScissor ? static_cast<uint32_t>(_scissor.x) : 0u;
+        uint32_t scY0 = _hasScissor ? static_cast<uint32_t>(_scissor.y) : 0u;
+        uint32_t scX1 = _hasScissor ? static_cast<uint32_t>(_scissor.x + _scissor.width)  : W;
+        uint32_t scY1 = _hasScissor ? static_cast<uint32_t>(_scissor.y + _scissor.height) : H;
+        if (scX0 > W) scX0 = W;
+        if (scY0 > H) scY0 = H;
+        if (scX1 > W) scX1 = W;
+        if (scY1 > H) scY1 = H;
+        if (scX1 < scX0) scX1 = scX0;
+        if (scY1 < scY0) scY1 = scY0;
+        emitCtx2(R_028250_PA_SC_VPORT_SCISSOR_0_TL,
+                 (scX0 & 0x7FFFu) | ((scY0 & 0x7FFFu) << 16) | S_028250_WINDOW_OFFSET_DISABLE(1),
+                 S_028254_BR_X(scX1) | S_028254_BR_Y(scY1));
+        _scDirty = NO;
+    }
+    if (_vpDirty) {
+        const double vpX = _hasViewport ? _viewport.originX : 0.0;
+        const double vpY = _hasViewport ? _viewport.originY : 0.0;
+        const double vpW = _hasViewport ? _viewport.width   : static_cast<double>(W);
+        const double vpH = _hasViewport ? _viewport.height  : static_cast<double>(H);
+        const double vpZNear = _hasViewport ? _viewport.znear : 0.0;
+        const double vpZFar  = _hasViewport ? _viewport.zfar  : 1.0;
+        const float zMin = static_cast<float>(std::min(vpZNear, vpZFar));
+        const float zMax = static_cast<float>(std::max(vpZNear, vpZFar));
+        emitCtx2(R_0282D0_PA_SC_VPORT_ZMIN_0, f2u(zMin), f2u(zMax));
+        emitCtx(R_02843C_PA_CL_VPORT_XSCALE,  f2u(static_cast<float>(vpW * 0.5)));
+        emitCtx(R_028440_PA_CL_VPORT_XOFFSET, f2u(static_cast<float>(vpX + vpW * 0.5)));
+        emitCtx(R_028444_PA_CL_VPORT_YSCALE,  f2u(static_cast<float>(-0.5 * vpH)));
+        emitCtx(R_028448_PA_CL_VPORT_YOFFSET, f2u(static_cast<float>(vpY + vpH * 0.5)));
+        emitCtx(R_02844C_PA_CL_VPORT_ZSCALE,  f2u(static_cast<float>(vpZFar - vpZNear)));
+        emitCtx(R_028450_PA_CL_VPORT_ZOFFSET, f2u(static_cast<float>(vpZNear)));
+        _vpDirty = NO;
+    }
+    if (_cullDirty) {
+        // Metal default frontFacingWinding is Clockwise (_ccwFront=NO).
+        // On GFX11 PA_SU_SC_MODE_CNTL.FACE: 0 = CCW front, 1 = CW front (matches Metal visual winding directly!).
+        emitCtx(R_028814_PA_SU_SC_MODE_CNTL,
+                0x00000240u | S_028814_FACE(_ccwFront ? 0 : 1) |
+                S_028814_CULL_FRONT(_cullFront ? 1 : 0) | S_028814_CULL_BACK(_cullBack ? 1 : 0));
+        _cullDirty = NO;
+    }
+
+    // 6. Bind VS & PS user SGPR argument tables (skip unchanged SH writes)
+    const uint32_t vStart32 = static_cast<uint32_t>(vertexStart);
+    const uint32_t bInst32  = static_cast<uint32_t>(baseInstance);
+    if (!_lastVsUserDataValid) {
+        emitSh2(R_00B230_SPI_SHADER_USER_DATA_GS_0, static_cast<uint32_t>(vsArgVa), static_cast<uint32_t>(vsArgVa >> 32));
+        emitSh(R_00B230_SPI_SHADER_USER_DATA_GS_0 + 8u,  vStart32);
+        emitSh(R_00B230_SPI_SHADER_USER_DATA_GS_0 + 12u, bInst32);
+        emitSh(R_00B230_SPI_SHADER_USER_DATA_GS_0 + 16u, 0u);
+        _lastVertexStart = vStart32;
+        _lastBaseInstance = bInst32;
+        _lastVsUserDataValid = YES;
+    } else {
+        if (vStart32 != _lastVertexStart) {
+            emitSh(R_00B230_SPI_SHADER_USER_DATA_GS_0 + 8u, vStart32);
+            _lastVertexStart = vStart32;
+        }
+        if (bInst32 != _lastBaseInstance) {
+            emitSh(R_00B230_SPI_SHADER_USER_DATA_GS_0 + 12u, bInst32);
+            _lastBaseInstance = bInst32;
         }
     }
-    emitCtx(R_028754_SX_PS_DOWNCONVERT, sxDown);
-    emitCtx(R_028758_SX_BLEND_OPT_EPSILON, sxEps);
-    emitCtx(R_02875C_SX_BLEND_OPT_CONTROL, sxCtrl);
-    bool anyBlendEn = false;
-    for (uint32_t i = 0; i < 4; i++) {
-        const bool blEn = (_pso->_blendEnabled[i] != NO);
-        if (blEn) anyBlendEn = true;
-        const uint32_t sxOpt = blEn
-            ? (S_028760_COLOR_COMB_FCN(V_028760_OPT_COMB_NONE) | S_028760_ALPHA_COMB_FCN(V_028760_OPT_COMB_NONE))
-            : (S_028760_COLOR_COMB_FCN(V_028760_OPT_COMB_BLEND_DISABLED) | S_028760_ALPHA_COMB_FCN(V_028760_OPT_COMB_BLEND_DISABLED));
-        emitCtx(R_028760_SX_MRT0_BLEND_OPT + i * 4u, sxOpt);
-        emitCtx(R_028780_CB_BLEND0_CONTROL + i * 4u, _pso->_cbBlendControl[i]);
-    }
-    emitCtx(R_028414_CB_BLEND_RED,   f2u(_blendColor[0]));
-    emitCtx(R_028418_CB_BLEND_GREEN, f2u(_blendColor[1]));
-    emitCtx(R_02841C_CB_BLEND_BLUE,  f2u(_blendColor[2]));
-    emitCtx(R_028420_CB_BLEND_ALPHA, f2u(_blendColor[3]));
-    emitCtx(R_028808_CB_COLOR_CONTROL, S_028808_MODE(cbTargetMask ? V_028808_CB_NORMAL : V_028808_CB_DISABLE) |
-                                       S_028808_DISABLE_DUAL_QUAD(anyBlendEn ? 1u : 0u) |
-                                       S_028808_ROP3(0xCCu));
-    emitCtx(R_028238_CB_TARGET_MASK, cbTargetMask);
-    emitCtx(R_02823C_CB_SHADER_MASK, cbShaderMask ? cbShaderMask : 0xFu);
-
-    // 4. Hardware Depth & Stencil (GFX11 ADDR_SW_64KB_Z_X = 24, HTILE disabled)
-    const bool hasZ = (_depthTarget != nil && _depthTarget->_dbZAlignedVa != 0);
-    const bool hasS = (_stencilTarget != nil && _stencilTarget->_dbStAlignedVa != 0);
-    const bool dssDepthTest  = hasZ && _depthStencil &&
-                               (_depthStencil->_depthWrite || _depthStencil->_depthCompare != MTLCompareFunctionAlways);
-    const bool dssDepthWrite = hasZ && _depthStencil && _depthStencil->_depthWrite;
-    const bool dssStencilEn  = hasS && _depthStencil && _depthStencil->_hasStencil;
-    emitCtx(R_028000_DB_RENDER_CONTROL,
-            S_028000_DEPTH_COMPRESS_DISABLE(1) | S_028000_STENCIL_COMPRESS_DISABLE(1));
-    emitCtx(R_028ABC_DB_HTILE_SURFACE, 0u);
-    emitCtx(R_028014_DB_HTILE_DATA_BASE, 0u);
-    emitCtx(R_028078_DB_HTILE_DATA_BASE_HI, 0u);
-    if (hasZ || hasS) {
-        const uint32_t dbW = hasZ ? _depthTarget->_dbPaddedW : _stencilTarget->_dbPaddedW;
-        const uint32_t dbH = hasZ ? _depthTarget->_dbPaddedH : _stencilTarget->_dbPaddedH;
-        emitCtx(R_028008_DB_DEPTH_VIEW, 0u);
-        emitCtx(R_02801C_DB_DEPTH_SIZE_XY, S_02801C_X_MAX(dbW - 1u) | S_02801C_Y_MAX(dbH - 1u));
-    }
-    if (hasZ) {
-        const uint32_t zFmt = (_depthTarget->_pixelFormat == MTLPixelFormatDepth16Unorm)
-                                  ? V_028040_Z_16 : V_028040_Z_32_FLOAT;
-        const uint64_t zVa = _depthTarget->_dbZAlignedVa;
-        emitCtx(R_028040_DB_Z_INFO,
-                S_028040_FORMAT(zFmt) | S_028040_SW_MODE(24u) | S_028040_ITERATE_256(1) | S_028040_ZRANGE_PRECISION(1));
-        emitCtx(R_028048_DB_Z_READ_BASE, static_cast<uint32_t>(zVa >> 8));
-        emitCtx(R_028068_DB_Z_READ_BASE_HI, static_cast<uint32_t>(zVa >> 40));
-        emitCtx(R_028050_DB_Z_WRITE_BASE, static_cast<uint32_t>(zVa >> 8));
-        emitCtx(R_028070_DB_Z_WRITE_BASE_HI, static_cast<uint32_t>(zVa >> 40));
-    } else {
-        emitCtx(R_028040_DB_Z_INFO, 0u);
-    }
-    if (hasS) {
-        const uint64_t sVa = _stencilTarget->_dbStAlignedVa;
-        emitCtx(R_028044_DB_STENCIL_INFO,
-                S_028044_FORMAT(V_028044_STENCIL_8) | S_028044_SW_MODE(24u) | S_028044_ITERATE_256(1));
-        emitCtx(R_02804C_DB_STENCIL_READ_BASE, static_cast<uint32_t>(sVa >> 8));
-        emitCtx(R_02806C_DB_STENCIL_READ_BASE_HI, static_cast<uint32_t>(sVa >> 40));
-        emitCtx(R_028054_DB_STENCIL_WRITE_BASE, static_cast<uint32_t>(sVa >> 8));
-        emitCtx(R_028074_DB_STENCIL_WRITE_BASE_HI, static_cast<uint32_t>(sVa >> 40));
-    } else {
-        emitCtx(R_028044_DB_STENCIL_INFO, 0u);
-    }
-    const uint32_t zFunc = dssDepthTest ? mtlCompareToGfx11(_depthStencil->_depthCompare) : 7u;
-    const uint32_t sFuncF = dssStencilEn ? _depthStencil->_frontCompare : 7u;
-    const uint32_t sFuncB = dssStencilEn ? _depthStencil->_backCompare : 7u;
-    emitCtx(R_028800_DB_DEPTH_CONTROL,
-            S_028800_STENCIL_ENABLE(dssStencilEn ? 1u : 0u) |
-            S_028800_Z_ENABLE(dssDepthTest ? 1u : 0u) |
-            S_028800_Z_WRITE_ENABLE(dssDepthWrite ? 1u : 0u) |
-            ((zFunc & 7u) << 4) |
-            (dssStencilEn ? (1u << 7) : 0u) |
-            ((sFuncF & 7u) << 8) |
-            ((sFuncB & 7u) << 20));
-    emitCtx(R_028804_DB_EQAA, 0x00130000u);
-    emitCtx(R_02800C_DB_RENDER_OVERRIDE, 0x00010000u);
-    emitCtx(R_028010_DB_RENDER_OVERRIDE2, 0x08000000u);
-    if (dssStencilEn) {
-        emitCtx(R_02842C_DB_STENCIL_CONTROL,
-                S_02842C_STENCILFAIL(_depthStencil->_frontFail) |
-                S_02842C_STENCILZPASS(_depthStencil->_frontPass) |
-                S_02842C_STENCILZFAIL(_depthStencil->_frontDepthFail) |
-                S_02842C_STENCILFAIL_BF(_depthStencil->_backFail) |
-                S_02842C_STENCILZPASS_BF(_depthStencil->_backPass) |
-                S_02842C_STENCILZFAIL_BF(_depthStencil->_backDepthFail));
-        emitCtx(R_028430_DB_STENCILREFMASK,
-                S_028430_STENCILTESTVAL(_stencilRefFront) |
-                S_028430_STENCILMASK(_depthStencil->_frontReadMask) |
-                S_028430_STENCILWRITEMASK(_depthStencil->_frontWriteMask) |
-                S_028430_STENCILOPVAL(1u));
-        emitCtx(R_028434_DB_STENCILREFMASK_BF,
-                S_028434_STENCILTESTVAL_BF(_stencilRefBack) |
-                S_028434_STENCILMASK_BF(_depthStencil->_backReadMask) |
-                S_028434_STENCILWRITEMASK_BF(_depthStencil->_backWriteMask) |
-                S_028434_STENCILOPVAL_BF(1u));
-    } else {
-        emitCtx(R_02842C_DB_STENCIL_CONTROL, 0u);
-    }
-    emitCtx(R_028B70_DB_ALPHA_TO_MASK, 0x00018700u);
-    emitCtx(R_028710_SPI_SHADER_Z_FORMAT, 0u);
-
-    // 5. Viewport & Scissor
-    const double vpX = _hasViewport ? _viewport.originX : 0.0;
-    const double vpY = _hasViewport ? _viewport.originY : 0.0;
-    const double vpW = _hasViewport ? _viewport.width   : static_cast<double>(W);
-    const double vpH = _hasViewport ? _viewport.height  : static_cast<double>(H);
-    uint32_t scX0 = _hasScissor ? static_cast<uint32_t>(_scissor.x) : 0u;
-    uint32_t scY0 = _hasScissor ? static_cast<uint32_t>(_scissor.y) : 0u;
-    uint32_t scX1 = _hasScissor ? static_cast<uint32_t>(_scissor.x + _scissor.width)  : W;
-    uint32_t scY1 = _hasScissor ? static_cast<uint32_t>(_scissor.y + _scissor.height) : H;
-    if (scX0 > W) scX0 = W;
-    if (scY0 > H) scY0 = H;
-    if (scX1 > W) scX1 = W;
-    if (scY1 > H) scY1 = H;
-    if (scX1 < scX0) scX1 = scX0;
-    if (scY1 < scY0) scY1 = scY0;
-
-    emitCtx2(R_028030_PA_SC_SCREEN_SCISSOR_TL, 0u, S_028034_BR_X(W) | S_028034_BR_Y(H));
-    emitCtx2(R_028204_PA_SC_WINDOW_SCISSOR_TL, 0u, S_028208_BR_X(W) | S_028208_BR_Y(H));
-    emitCtx2(R_028250_PA_SC_VPORT_SCISSOR_0_TL,
-             (scX0 & 0x7FFFu) | ((scY0 & 0x7FFFu) << 16) | S_028250_WINDOW_OFFSET_DISABLE(1),
-             S_028254_BR_X(scX1) | S_028254_BR_Y(scY1));
-    const double vpZNear = _hasViewport ? _viewport.znear : 0.0;
-    const double vpZFar  = _hasViewport ? _viewport.zfar  : 1.0;
-    const float zMin = static_cast<float>(std::min(vpZNear, vpZFar));
-    const float zMax = static_cast<float>(std::max(vpZNear, vpZFar));
-    emitCtx2(R_0282D0_PA_SC_VPORT_ZMIN_0, f2u(zMin), f2u(zMax));
-
-    emitCtx(R_02843C_PA_CL_VPORT_XSCALE,  f2u(static_cast<float>(vpW * 0.5)));
-    emitCtx(R_028440_PA_CL_VPORT_XOFFSET, f2u(static_cast<float>(vpX + vpW * 0.5)));
-    emitCtx(R_028444_PA_CL_VPORT_YSCALE,  f2u(static_cast<float>(-0.5 * vpH)));
-    emitCtx(R_028448_PA_CL_VPORT_YOFFSET, f2u(static_cast<float>(vpY + vpH * 0.5)));
-    emitCtx(R_02844C_PA_CL_VPORT_ZSCALE,  f2u(static_cast<float>(vpZFar - vpZNear)));
-    emitCtx(R_028450_PA_CL_VPORT_ZOFFSET, f2u(static_cast<float>(vpZNear)));
-    emitCtx(R_028818_PA_CL_VTE_CNTL, S_028818_VPORT_X_SCALE_ENA(1) | S_028818_VPORT_X_OFFSET_ENA(1) |
-                                     S_028818_VPORT_Y_SCALE_ENA(1) | S_028818_VPORT_Y_OFFSET_ENA(1) |
-                                     S_028818_VPORT_Z_SCALE_ENA(1) | S_028818_VPORT_Z_OFFSET_ENA(1) |
-                                     S_028818_VTX_W0_FMT(1));
-    emitCtx(R_028810_PA_CL_CLIP_CNTL, S_028810_DX_CLIP_SPACE_DEF(1) | S_028810_DX_RASTERIZATION_KILL(0) |
-                                      S_028810_DX_LINEAR_ATTR_CLIP_ENA(1));
-    // Metal default frontFacingWinding is Clockwise (_ccwFront=NO).
-    // On GFX11 PA_SU_SC_MODE_CNTL.FACE: 0 = CCW front, 1 = CW front (matches Metal visual winding directly!).
-    emitCtx(R_028814_PA_SU_SC_MODE_CNTL,
-            0x00000240u | S_028814_FACE(_ccwFront ? 0 : 1) |
-            S_028814_CULL_FRONT(_cullFront ? 1 : 0) | S_028814_CULL_BACK(_cullBack ? 1 : 0));
-    emitCtx(R_028A00_PA_SU_POINT_SIZE, 0x00080008u);
-    emitCtx(R_028BDC_PA_SC_LINE_CNTL, 0u);
-    emitCtx(R_028BE0_PA_SC_AA_CONFIG, 0u);
-    emitCtx2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, 0xFFFFFFFFu, 0xFFFFFFFFu);
-    emitCtx(R_028A48_PA_SC_MODE_CNTL_0, 0x00000022u);
-    emitCtx(R_028A4C_PA_SC_MODE_CNTL_1, 0x760201BCu);
-    emitCtx(R_028A84_VGT_PRIMITIVEID_EN, 0u);
-    emitCtx(R_028B90_VGT_GS_INSTANCE_CNT, S_028B90_CNT(1));
-
-    // 6. Bind GFX11 NGG Vertex Shader (HW ES/GS) & Pixel Shader (HW PS)
-    // Exact Mesa RADV Phoenix GFX11 values: CU_EN=0x3D (set in preamble), LATE_ALLOC_GS=63, GE_PC_ALLOC=16 lines.
-    const uint64_t vsVa = _pso->_vsCodeBo.gpuAddress;
-    emitSh2(R_00B320_SPI_SHADER_PGM_LO_ES, static_cast<uint32_t>(vsVa >> 8), static_cast<uint32_t>(vsVa >> 40));
-    emitSh2(R_00B228_SPI_SHADER_PGM_RSRC1_GS, vs.rsrc1, vs.rsrc2);
-    emitSh(R_00B204_SPI_SHADER_PGM_RSRC4_GS, S_00B204_CU_EN_GFX11(0u) | S_00B204_SPI_SHADER_LATE_ALLOC_GS_GFX10(63u) |
-                                              S_00B204_INST_PREF_SIZE(vs.rsrc3 & 0xFu));
-
-    const uint32_t nParams = vs.numParamExports;
-    emitCtx(R_0286C4_SPI_VS_OUT_CONFIG, S_0286C4_VS_EXPORT_COUNT(nParams ? nParams - 1u : 0u) |
-                                        S_0286C4_NO_PC_EXPORT(nParams == 0 ? 1u : 0u));
-    emitCtx2(R_028708_SPI_SHADER_IDX_FORMAT, S_028708_IDX0_EXPORT_FORMAT(V_028708_SPI_SHADER_1COMP),
-                                             S_02870C_POS0_EXPORT_FORMAT(V_02870C_SPI_SHADER_4COMP));
-    emitCtx(R_02881C_PA_CL_VS_OUT_CNTL, 0u);
-    emitCtx(R_0287FC_GE_MAX_OUTPUT_PER_SUBGROUP, S_0287FC_MAX_VERTS_PER_SUBGROUP(128));
-    emitCtx(R_028B4C_GE_NGG_SUBGRP_CNTL, S_028B4C_PRIM_AMP_FACTOR(1));
-    emitCtx(R_028B54_VGT_SHADER_STAGES_EN, S_028B54_ES_EN(V_028B54_ES_STAGE_REAL) |
-                                           S_028B54_PRIMGEN_EN(1) | S_028B54_PRIMGEN_PASSTHRU_EN(1) |
-                                           S_028B54_GS_W32_EN(1) | S_028B54_MAX_PRIMGRP_IN_WAVE(2));
-
-    const uint64_t psVa = _pso->_psCodeBo.gpuAddress;
-    emitSh2(R_00B020_SPI_SHADER_PGM_LO_PS, static_cast<uint32_t>(psVa >> 8), static_cast<uint32_t>(psVa >> 40));
-    emitSh2(R_00B028_SPI_SHADER_PGM_RSRC1_PS, ps.rsrc1, ps.rsrc2);
-    emitSh(R_00B004_SPI_SHADER_PGM_RSRC4_PS, S_00B004_CU_EN(0u) | S_00B004_INST_PREF_SIZE((ps.rsrc3 >> 16) & 0xFu));
-
-    // Program GFX11 graphics hardware scratch (SPI_TMPRING_SIZE + SPI_GFX_SCRATCH_BASE_LO/HI) when VS or PS spills
-    const uint32_t needScratch = std::max(vs.scratchBytesPerWave, ps.scratchBytesPerWave);
-    if (needScratch > 0) {
-        uint32_t waveBytes = 0;
-        const uint64_t scrVa = [dev ensureHwScratchBytesPerWave:needScratch waveBytesOut:&waveBytes];
-        if (scrVa && waveBytes) {
-            const uint32_t tmpring = S_0286E8_WAVES(384u) | S_0286E8_WAVESIZE(waveBytes >> 8);
-            emitCtx(R_0286E8_SPI_TMPRING_SIZE, tmpring);
-            emitCtx(R_0286E8_SPI_TMPRING_SIZE + 4u, static_cast<uint32_t>(scrVa >> 8));
-            emitCtx(R_0286E8_SPI_TMPRING_SIZE + 8u, static_cast<uint32_t>(scrVa >> 40));
-        }
+    if (!_lastFsUserDataValid) {
+        emitSh2(R_00B030_SPI_SHADER_USER_DATA_PS_0, static_cast<uint32_t>(fsArgVa), static_cast<uint32_t>(fsArgVa >> 32));
+        _lastFsUserDataValid = YES;
     }
 
-    emitCtx(R_028714_SPI_SHADER_COL_FORMAT, spiColFmt);
-    emitCtx(R_0286CC_SPI_PS_INPUT_ENA, ps.spiPsInputEna);
-    emitCtx(R_0286D0_SPI_PS_INPUT_ADDR, ps.spiPsInputAddr);
-    const uint32_t psNumInterp = ps.numParamInputs;
-    emitCtx(R_0286D8_SPI_PS_IN_CONTROL, S_0286D8_NUM_INTERP(psNumInterp) | S_0286D8_PS_W32_EN(1));
-    emitCtx(R_0286E0_SPI_BARYC_CNTL, 0u);
-    emitCtx(R_02880C_DB_SHADER_CONTROL,
-            S_02880C_Z_ORDER(V_02880C_EARLY_Z_THEN_LATE_Z) |
-            S_02880C_KILL_ENABLE(ps.usesDiscard ? 1u : 0u));
-    for (uint32_t i = 0; i < psNumInterp; i++) {
-        const uint32_t cntl = (i < nParams) ? S_028644_OFFSET(i)
-                                            : (S_028644_OFFSET(0x20u) | S_028644_DEFAULT_VAL(0u));
-        emitCtx(R_028644_SPI_PS_INPUT_CNTL_0 + i * 4u, cntl);
-    }
-
-    // Bind VS & PS user SGPR argument tables
-    emitSh2(R_00B230_SPI_SHADER_USER_DATA_GS_0, static_cast<uint32_t>(vsArgVa), static_cast<uint32_t>(vsArgVa >> 32));
-    emitSh(R_00B230_SPI_SHADER_USER_DATA_GS_0 + 8u,  static_cast<uint32_t>(vertexStart));
-    emitSh(R_00B230_SPI_SHADER_USER_DATA_GS_0 + 12u, static_cast<uint32_t>(baseInstance));
-    emitSh(R_00B230_SPI_SHADER_USER_DATA_GS_0 + 16u, 0u);
-    emitSh2(R_00B030_SPI_SHADER_USER_DATA_PS_0, static_cast<uint32_t>(fsArgVa), static_cast<uint32_t>(fsArgVa >> 32));
-
-    // 7. Primitive topology & DRAW (with per-draw hardware checkpoint marker)
-    if (_cb->_passMarkerVa) {
+    // 7. Primitive topology & DRAW (non-blocking periodic checkpoint marker — no WR_CONFIRM CP stall!)
+    if (_cb->_passMarkerVa && (_cb->_passDrawCount & 15u) == 0u) {
         emitDw(pkt3Raw(PKT3_WRITE_DATA, 3));
-        emitDw((5u << 8) | (1u << 20));
+        emitDw(5u << 8);
         emitDw(static_cast<uint32_t>(_cb->_passMarkerVa));
         emitDw(static_cast<uint32_t>(_cb->_passMarkerVa >> 32));
         emitDw(0x10000u | (_cb->_passDrawCount & 0xFFFFu));
@@ -2790,11 +2954,18 @@ struct PhxCmdOp {
         _lastGsOutPrim = gsOutPrim;
         _cb->_ibLastGsOutPrim = gsOutPrim;
     }
-    emitDw(pkt3Raw(PKT3_SET_UCONFIG_REG_INDEX, 1));
-    emitDw(((R_030908_VGT_PRIMITIVE_TYPE - CIK_UCONFIG_REG_OFFSET) >> 2) | (1u << 28));
-    emitDw(prim);
-    emitDw(pkt3Raw(PKT3_NUM_INSTANCES, 0));
-    emitDw(static_cast<uint32_t>(instanceCount));
+    if (prim != _lastPrim) {
+        emitDw(pkt3Raw(PKT3_SET_UCONFIG_REG_INDEX, 1));
+        emitDw(((R_030908_VGT_PRIMITIVE_TYPE - CIK_UCONFIG_REG_OFFSET) >> 2) | (1u << 28));
+        emitDw(prim);
+        _lastPrim = prim;
+    }
+    const uint32_t inst32 = static_cast<uint32_t>(instanceCount);
+    if (inst32 != _lastInstCount) {
+        emitDw(pkt3Raw(PKT3_NUM_INSTANCES, 0));
+        emitDw(inst32);
+        _lastInstCount = inst32;
+    }
     if (indexBuf) {
         const uint64_t ibAddr = indexBuf.gpuAddress + indexOffset;
         const uint32_t idxBytes = (indexType == MTLIndexTypeUInt32) ? 4u : 2u;
@@ -2802,10 +2973,17 @@ struct PhxCmdOp {
                                     ? static_cast<uint32_t>((indexBuf.length - indexOffset) / idxBytes)
                                     : static_cast<uint32_t>(vertexCount);
         const uint32_t idxType = (indexType == MTLIndexTypeUInt32) ? V_028A7C_VGT_INDEX_32 : V_028A7C_VGT_INDEX_16;
-        emitCtx(R_02840C_VGT_MULTI_PRIM_IB_RESET_INDX, (indexType == MTLIndexTypeUInt32) ? 0xFFFFFFFFu : 0xFFFFu);
-        emitDw(pkt3Raw(PKT3_SET_UCONFIG_REG_INDEX, 1));
-        emitDw(((R_03090C_VGT_INDEX_TYPE - CIK_UCONFIG_REG_OFFSET) >> 2) | (2u << 28));
-        emitDw(idxType);
+        const uint32_t idxReset = (indexType == MTLIndexTypeUInt32) ? 0xFFFFFFFFu : 0xFFFFu;
+        if (idxReset != _lastIdxResetVal) {
+            emitCtx(R_02840C_VGT_MULTI_PRIM_IB_RESET_INDX, idxReset);
+            _lastIdxResetVal = idxReset;
+        }
+        if (idxType != _lastIdxType) {
+            emitDw(pkt3Raw(PKT3_SET_UCONFIG_REG_INDEX, 1));
+            emitDw(((R_03090C_VGT_INDEX_TYPE - CIK_UCONFIG_REG_OFFSET) >> 2) | (2u << 28));
+            emitDw(idxType);
+            _lastIdxType = idxType;
+        }
         emitDw(pkt3Raw(PKT3_DRAW_INDEX_2, 4));
         emitDw(maxIdx);
         emitDw(static_cast<uint32_t>(ibAddr));
@@ -2822,6 +3000,14 @@ struct PhxCmdOp {
     _cb->_passLastOp = ps.entryName;
     if (const char *dumpDir = phxDumpDir()) {
         char opBuf[420];
+        const double dVpX = _hasViewport ? _viewport.originX : 0.0;
+        const double dVpY = _hasViewport ? _viewport.originY : 0.0;
+        const double dVpW = _hasViewport ? _viewport.width   : static_cast<double>(W);
+        const double dVpH = _hasViewport ? _viewport.height  : static_cast<double>(H);
+        const uint32_t dScX0 = _hasScissor ? static_cast<uint32_t>(_scissor.x) : 0u;
+        const uint32_t dScY0 = _hasScissor ? static_cast<uint32_t>(_scissor.y) : 0u;
+        const uint32_t dScW  = _hasScissor ? static_cast<uint32_t>(_scissor.width) : W;
+        const uint32_t dScH  = _hasScissor ? static_cast<uint32_t>(_scissor.height) : H;
         const uint32_t t0w = _fsTex[0] ? static_cast<uint32_t>(_fsTex[0]->_width) : 0u;
         const uint32_t t0h = _fsTex[0] ? static_cast<uint32_t>(_fsTex[0]->_height) : 0u;
         const uint32_t t3w = _fsTex[3] ? static_cast<uint32_t>(_fsTex[3]->_width) : 0u;
@@ -2832,7 +3018,7 @@ struct PhxCmdOp {
         std::snprintf(opBuf, sizeof(opBuf), "vs=%s ps=%s pt=%lu pf=%lu %ux%u(ios=%u,L=%lu,s=%d) sc=%u,%u+%u,%u vp=%.0f,%.0f+%.0f,%.0f v=%lu bld=0x%x wm=%x t0=%ux%u t3=%ux%u(m=%u) s0=0x%x",
                       vs.entryName.c_str(), ps.entryName.c_str(), (unsigned long)primType,
                       primaryRt ? (unsigned long)primaryRt->_pixelFormat : 0ul, W, H, rtIos, (unsigned long)_rtLevel[0], _cbStagingBo[0] ? 1 : 0,
-                      scX0, scY0, scX1 - scX0, scY1 - scY0, vpX, vpY, vpW, vpH, (unsigned long)vertexCount,
+                      dScX0, dScY0, dScW, dScH, dVpX, dVpY, dVpW, dVpH, (unsigned long)vertexCount,
                       _pso->_cbBlendControl[0], _pso->_writeMask[0], t0w, t0h, t3w, t3h, t3m, s0w0);
         std::string p = std::string(dumpDir) + "/draws.txt";
         if (FILE *fp = std::fopen(p.c_str(), "a")) {
@@ -4308,6 +4494,7 @@ struct PhxCmdOp {
                 enc->_cbStagingPitchPx[0] = svStgPitch[m];
                 enc->_cbStagingBpr[0] = svStgBpr[m];
                 enc->_pso = cPso;
+                [enc invalidateEmittedState];
                 [enc setFragmentBytes:gpuClearColors[m] length:16 atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
@@ -4329,6 +4516,7 @@ struct PhxCmdOp {
             enc->_fsBufVa[0] = 0;
             enc->_fsBufSize[0] = 0;
             enc->_fsBufMask &= ~1u;
+            [enc invalidateEmittedState];
         }
     }
     return enc;

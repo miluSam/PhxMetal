@@ -719,12 +719,14 @@ void PhxAMDFramebuffer::handleVblTick() {
         }
     }
     if (vblTimer_ && vblPeriodAbs_) {
-        // Hardware scanline-phase-locked VBL PLL: read DCN 3.1.4 OTG0_STATUS_POSITION
-        // and schedule the next VBL tick directly onto the real hardware VBlank edge.
-        // Eliminates beat-frequency micro-judder and flip-wait stalls!
+        // Hardware scanline-phase-locked VBL PLL with adaptive wakeup-latency feedforward:
+        // read DCN 3.1.4 OTG0_STATUS_POSITION adjacent to clock_get_uptime() and wake right on
+        // the real hardware vBlankStart edge (centered near 0 us error, zero beat-frequency judder).
         bool pllLocked = false;
         if (powered_ && gPhxDispVblPll != 0 && gpu_) {
             PhxDispOtgPhase ph{};
+            uint64_t tPhase = 0;
+            clock_get_uptime(&tPhase);
             if (gpu_->callPlatformFunction("PhxReadOtgPhase", false, &ph, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
                 ph.vTotal >= 480u && ph.vTotal <= 8192u && ph.vBlankStart < ph.vTotal &&
                 ph.exactMilliHz >= 23000u && ph.exactMilliHz <= 360000u) {
@@ -736,15 +738,23 @@ void PhxAMDFramebuffer::handleVblTick() {
                 const uint64_t effPeriodNs = hwFrameNs * div;
                 nanoseconds_to_absolutetime(effPeriodNs, &vblPeriodAbs_);
 
-                // Signed distance from vBlankStart at tick arrival (for telemetry)
+                // Signed distance from vBlankStart at tick arrival (positive = woke after vBlankStart)
                 int32_t errLines = static_cast<int32_t>(ph.vCount) - static_cast<int32_t>(ph.vBlankStart);
                 const int32_t halfVt = static_cast<int32_t>(ph.vTotal / 2u);
                 if (errLines > halfVt) errLines -= static_cast<int32_t>(ph.vTotal);
                 if (errLines < -halfVt) errLines += static_cast<int32_t>(ph.vTotal);
-                gPhxDispVblErrUs = static_cast<int>((static_cast<int64_t>(errLines) * static_cast<int64_t>(hwFrameNs)) /
-                                                    (static_cast<int64_t>(ph.vTotal) * 1000ll));
+                const int64_t errNs = (static_cast<int64_t>(errLines) * static_cast<int64_t>(hwFrameNs)) /
+                                      static_cast<int64_t>(ph.vTotal);
+                gPhxDispVblErrUs = static_cast<int>(errNs / 1000ll);
 
-                // Scanlines remaining until the NEXT hardware vBlankStart edge
+                // Gently adapt XNU wakeup-latency lead compensation (I-term, clamped 0..1.2 ms)
+                if (errNs > -2000000ll && errNs < 2000000ll) {
+                    vblLeadNs_ += errNs / 8ll;
+                    if (vblLeadNs_ < 0) vblLeadNs_ = 0;
+                    if (vblLeadNs_ > 1200000ll) vblLeadNs_ = 1200000ll;
+                }
+
+                // Exact scanlines remaining until the NEXT hardware vBlankStart edge
                 uint32_t linesToVbl = (ph.vBlankStart >= ph.vCount)
                                           ? (ph.vBlankStart - ph.vCount)
                                           : (ph.vTotal - ph.vCount + ph.vBlankStart);
@@ -752,17 +762,25 @@ void PhxAMDFramebuffer::handleVblTick() {
                 if (linesToVbl < (ph.vTotal / 4u))
                     linesToVbl += ph.vTotal;
 
-                uint64_t delayNs = (static_cast<uint64_t>(linesToVbl) * hwFrameNs) / ph.vTotal;
-                if (div > 1u) delayNs += hwFrameNs * (div - 1u);
+                uint64_t hwDelayNs = (static_cast<uint64_t>(linesToVbl) * hwFrameNs) / ph.vTotal;
+                if (div > 1u) hwDelayNs += hwFrameNs * (div - 1u);
                 const uint64_t minNs = effPeriodNs / 2u;
                 const uint64_t maxNs = effPeriodNs + hwFrameNs;
-                if (delayNs < minNs) delayNs = minNs;
-                if (delayNs > maxNs) delayNs = maxNs;
+                if (hwDelayNs < minNs) hwDelayNs = minNs;
+                if (hwDelayNs > maxNs) hwDelayNs = maxNs;
 
-                uint64_t delayAbs = 0;
-                nanoseconds_to_absolutetime(delayNs, &delayAbs);
-                nextVblAbs_ = now + delayAbs;
-                vblTimer_->wakeAtTime(kIOTimeOptionsWithLeeway, nextVblAbs_, 0);
+                // Report exact hardware next-VBlank timestamp to DisplayPipe, while waking the timer
+                // vblLeadNs_ earlier so the callback lands right on hardware vBlankStart!
+                uint64_t hwDelayAbs = 0;
+                nanoseconds_to_absolutetime(hwDelayNs, &hwDelayAbs);
+                nextVblAbs_ = tPhase + hwDelayAbs;
+
+                uint64_t wakeDelayNs = (hwDelayNs > static_cast<uint64_t>(vblLeadNs_) + minNs)
+                                           ? (hwDelayNs - static_cast<uint64_t>(vblLeadNs_))
+                                           : minNs;
+                uint64_t wakeDelayAbs = 0;
+                nanoseconds_to_absolutetime(wakeDelayNs, &wakeDelayAbs);
+                vblTimer_->wakeAtTime(kIOTimeOptionsWithLeeway, tPhase + wakeDelayAbs, 0);
                 pllLocked = true;
             }
         }

@@ -223,6 +223,7 @@ private:
     uint64_t            vblPeriodAbs_{0};
     uint64_t            lastVblAbs_{0};
     uint64_t            nextVblAbs_{0};
+    int64_t             vblLeadNs_{300000};
     VblListener         vblListeners_[kMaxVblListeners]{};
     PhxDispHwInfo       dispInfo_{};
     ActiveModeDesc      modes_[2]{};

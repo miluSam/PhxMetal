@@ -34,6 +34,7 @@
 #include <immintrin.h>
 #endif
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -107,7 +108,7 @@ static const std::string &phxIsaCacheDir() {
         } else {
             base = "/var/tmp";
         }
-        std::string dir = base + "/PhxMetalISA_v2";
+        std::string dir = base + "/PhxMetalISA_v3";
         ::mkdir(dir.c_str(), 0755);
         return dir;
     }();
@@ -128,7 +129,7 @@ static bool phxLoadDiskIsa(uint64_t key, phx::CompiledShader &out) {
     }
     PhxDiskIsaHeader hdr{};
     if (::read(fd, &hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr)) ||
-        hdr.magic != 0x50485832u || hdr.version != 2u || hdr.key != key ||
+        hdr.magic != 0x50485832u || hdr.version != 3u || hdr.key != key ||
         hdr.nameLen > 512u || hdr.codeDwords == 0u || hdr.codeDwords > 2000000u) {
         ::close(fd);
         return false;
@@ -192,7 +193,7 @@ static void phxSaveDiskIsa(uint64_t key, const phx::CompiledShader &s) {
     if (fd < 0) return;
     PhxDiskIsaHeader hdr{};
     hdr.magic = 0x50485832u;
-    hdr.version = 2u;
+    hdr.version = 3u;
     hdr.key = key;
     hdr.stage = static_cast<uint32_t>(s.stage);
     hdr.rsrc1 = s.rsrc1;
@@ -454,6 +455,39 @@ struct CachedIsaEntry {
     phx::CompiledShader shader;
     PhxMTLPluginBuffer *codeBo;
 };
+struct PhxCompileFlight {
+    std::condition_variable completed;
+    bool done = false;
+    bool succeeded = false;
+    __strong NSError *error = nil;
+};
+struct PhxCompileFlightPublisher {
+    std::mutex *mutex;
+    std::unordered_map<uint64_t, std::shared_ptr<PhxCompileFlight>> *flights;
+    uint64_t key;
+    std::shared_ptr<PhxCompileFlight> flight;
+    bool succeeded = false;
+    __strong NSError *error = nil;
+
+    PhxCompileFlightPublisher(std::mutex *cacheMutex,
+                              std::unordered_map<uint64_t, std::shared_ptr<PhxCompileFlight>> *activeFlights,
+                              uint64_t cacheKey, std::shared_ptr<PhxCompileFlight> state)
+        : mutex(cacheMutex), flights(activeFlights), key(cacheKey), flight(std::move(state)) {}
+    PhxCompileFlightPublisher(const PhxCompileFlightPublisher &) = delete;
+    PhxCompileFlightPublisher &operator=(const PhxCompileFlightPublisher &) = delete;
+
+    ~PhxCompileFlightPublisher() {
+        {
+            std::lock_guard<std::mutex> lock(*mutex);
+            auto it = flights->find(key);
+            if (it != flights->end() && it->second == flight) flights->erase(it);
+            flight->succeeded = succeeded;
+            flight->error = error;
+            flight->done = true;
+        }
+        flight->completed.notify_all();
+    }
+};
 struct PhxPooledBo {
     uint32_t handle;
     uint64_t gpuVa;
@@ -481,6 +515,12 @@ struct PhxPooledBo {
     std::vector<uint32_t> _gfxPreamble;
     std::mutex _isaCacheMutex;
     std::unordered_map<uint64_t, CachedIsaEntry> _isaCache;
+    std::unordered_map<uint64_t, std::shared_ptr<PhxCompileFlight>> _compileFlights;
+    std::atomic<uint64_t> _isaLookupCount;
+    std::atomic<uint64_t> _isaMemoryHitCount;
+    std::atomic<uint64_t> _isaDiskHitCount;
+    std::atomic<uint64_t> _isaCompileWaitCount;
+    std::atomic<uint64_t> _isaCompileCount;
     std::mutex _boPoolMutex;
     std::vector<PhxPooledBo> _boPool;
     uint64_t _boPoolBytes;
@@ -1379,6 +1419,8 @@ struct PhxCmdOp {
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
     NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
     NSMutableArray<id<MTLDrawable>> *_drawables;
+    NSMutableArray<NSNumber *> *_drawablePresentModes;
+    NSMutableArray<NSNumber *> *_drawablePresentValues;
     std::vector<std::pair<PhxMTLPluginEvent *, uint64_t>> _signalEvents;
     dispatch_group_t _submitGroup;
     dispatch_group_t _execGroup;
@@ -4591,17 +4633,24 @@ struct PhxCmdOp {
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
-    if (drawable) [_drawables addObject:drawable];
+    if (!drawable) return;
+    [_drawables addObject:drawable];
+    [_drawablePresentModes addObject:@0u];
+    [_drawablePresentValues addObject:@0.0];
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
-    (void)presentationTime;
-    [self presentDrawable:drawable];
+    if (!drawable) return;
+    [_drawables addObject:drawable];
+    [_drawablePresentModes addObject:@1u];
+    [_drawablePresentValues addObject:@(presentationTime)];
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
-    (void)duration;
-    [self presentDrawable:drawable];
+    if (!drawable) return;
+    [_drawables addObject:drawable];
+    [_drawablePresentModes addObject:@2u];
+    [_drawablePresentValues addObject:@(duration)];
 }
 
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
@@ -4781,9 +4830,32 @@ struct PhxCmdOp {
             i = j;
         }
 
+        // Presentation requests are issued only after the command queue has submitted
+        // this command buffer's work, preserving drawable/command-buffer ordering.
+        for (NSUInteger drawableIndex = 0; drawableIndex < _drawables.count; drawableIndex++) {
+            id<MTLDrawable> d = _drawables[drawableIndex];
+            const NSUInteger mode = [_drawablePresentModes[drawableIndex] unsignedIntegerValue];
+            const CFTimeInterval value = [_drawablePresentValues[drawableIndex] doubleValue];
+            if (mode == 1u) [d presentAtTime:value];
+            else if (mode == 2u) [d presentAfterMinimumDuration:value];
+            else [d present];
+        }
+        [_drawables removeAllObjects];
+        [_drawablePresentModes removeAllObjects];
+        [_drawablePresentValues removeAllObjects];
+
         // Unblock commitAndWaitUntilSubmitted NOW — all IBs are queued in FIFO order on hardware ring
         // (and any post-GPU CPU copybacks like STAGE_COPYBACK_RT have already completed above!).
         dispatch_group_leave(_submitGroup);
+        _status = MTLCommandBufferStatusScheduled;
+        _statusAtomic.store(MTLCommandBufferStatusScheduled, std::memory_order_release);
+        if (schedHandlers.count > 0) {
+            dispatch_queue_t q = queue ? [queue phxCompletionQueue]
+                                       : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+            dispatch_async(q, ^{
+                for (MTLCommandBufferHandler h in schedHandlers) h(self);
+            });
+        }
 
         const uint64_t wSeq0 = unwaitedSeq[0];
         const uint64_t wSeq1 = unwaitedSeq[1];
@@ -4825,10 +4897,6 @@ struct PhxCmdOp {
             _stagedTextures.clear();
             _ops.clear();
 
-            for (id<MTLDrawable> d in _drawables)
-                [d present];
-            [_drawables removeAllObjects];
-
             auto sigs = std::move(_signalEvents);
             _signalEvents.clear();
             for (const auto &s : sigs) {
@@ -4840,10 +4908,6 @@ struct PhxCmdOp {
             inFlightVec->clear();
 
             _gpuEndNs = nowNs();
-            _status = MTLCommandBufferStatusScheduled;
-            _statusAtomic.store(MTLCommandBufferStatusScheduled, std::memory_order_release);
-            for (MTLCommandBufferHandler h in schedHandlers) h(self);
-
             _status = MTLCommandBufferStatusCompleted;
             _statusAtomic.store(MTLCommandBufferStatusCompleted, std::memory_order_release);
 
@@ -4871,7 +4935,7 @@ struct PhxCmdOp {
 
 - (void)waitUntilScheduled {
     if (_inCompletion.load(std::memory_order_acquire) || gPhxOnExecQueue) return;
-    if (_execGroup) dispatch_group_wait(_execGroup, DISPATCH_TIME_FOREVER);
+    if (_submitGroup) dispatch_group_wait(_submitGroup, DISPATCH_TIME_FOREVER);
 }
 - (void)waitUntilCompleted {
     if (_inCompletion.load(std::memory_order_acquire) || gPhxOnExecQueue) return;
@@ -4891,7 +4955,14 @@ struct PhxCmdOp {
     }
 }
 - (void)__waitUntilScheduledAsync:(void (^)(void))block {
-    [self __waitUntilCompletedAsync:block];
+    if (!block) return;
+    if (_submitGroup) {
+        dispatch_queue_t q = _queue ? [_queue phxCompletionQueue]
+                                    : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_group_notify(_submitGroup, q, block);
+    } else {
+        block();
+    }
 }
 - (void)addPurgedHeap:(id<MTLHeap>)heap { (void)heap; }
 - (void)addPurgedResource:(id<MTLResource>)resource { (void)resource; }
@@ -4958,6 +5029,8 @@ struct PhxCmdOp {
     cb->_scheduledHandlers = [NSMutableArray array];
     cb->_completedHandlers = [NSMutableArray array];
     cb->_drawables = [NSMutableArray array];
+    cb->_drawablePresentModes = [NSMutableArray array];
+    cb->_drawablePresentValues = [NSMutableArray array];
     cb->_userDictionary = [NSMutableDictionary dictionary];
     cb->_status = MTLCommandBufferStatusNotEnqueued;
     cb->_statusAtomic.store(MTLCommandBufferStatusNotEnqueued, std::memory_order_release);
@@ -5059,6 +5132,11 @@ struct PhxCmdOp {
     _compileQueue = dispatch_queue_create("com.phxmetal.compile", cattr);
     for (uint32_t r = 0; r < PHX_RING_COUNT; r++) _lastSubmittedSeq[r] = 0;
     _pendingExecCount.store(0, std::memory_order_release);
+    _isaLookupCount.store(0, std::memory_order_relaxed);
+    _isaMemoryHitCount.store(0, std::memory_order_relaxed);
+    _isaDiskHitCount.store(0, std::memory_order_relaxed);
+    _isaCompileWaitCount.store(0, std::memory_order_relaxed);
+    _isaCompileCount.store(0, std::memory_order_relaxed);
     return self;
 }
 
@@ -6028,6 +6106,16 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
             compiledOut:(phx::CompiledShader &)out codeBoOut:(PhxMTLPluginBuffer * __strong *)boOut
                   error:(NSError **)error {
     if (error) *error = nil;
+    const uint64_t lookupNo = _isaLookupCount.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if ((lookupNo & 255u) == 0u) {
+        os_log_info(OS_LOG_DEFAULT,
+                    "PhxMTL ISA cache lookups=%llu memHits=%llu diskHits=%llu waits=%llu compiles=%llu",
+                    (unsigned long long)lookupNo,
+                    (unsigned long long)_isaMemoryHitCount.load(std::memory_order_relaxed),
+                    (unsigned long long)_isaDiskHitCount.load(std::memory_order_relaxed),
+                    (unsigned long long)_isaCompileWaitCount.load(std::memory_order_relaxed),
+                    (unsigned long long)_isaCompileCount.load(std::memory_order_relaxed));
+    }
     uint64_t key = 0;
     if (!hashFunctionBitcode(fn, key)) {
         if (error) *error = [NSError errorWithDomain:@"PhxMTLDriver" code:10
@@ -6079,30 +6167,57 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
                 else va.stepMode = 1;
                 va.stepRate = static_cast<uint32_t>(ld.stepRate ?: 1);
             }
-            const uint64_t h = (static_cast<uint64_t>(i) << 56) ^
-                               (static_cast<uint64_t>(va.bufferIndex) << 48) ^
-                               (static_cast<uint64_t>(va.format) << 40) ^
-                               (static_cast<uint64_t>(va.stepMode) << 36) ^
-                               (static_cast<uint64_t>(va.stride) << 16) ^
-                               static_cast<uint64_t>(va.offset);
-            key = (key ^ h) * 1099511628211ull;
+            // Mix fields independently so wider stride/offset values cannot overlap
+            // adjacent packed fields, and include every input that affects lowering.
+            key = (key ^ static_cast<uint64_t>(i)) * 1099511628211ull;
+            key = (key ^ static_cast<uint64_t>(va.bufferIndex)) * 1099511628211ull;
+            key = (key ^ static_cast<uint64_t>(va.format)) * 1099511628211ull;
+            key = (key ^ static_cast<uint64_t>(va.stepMode)) * 1099511628211ull;
+            key = (key ^ static_cast<uint64_t>(va.stride)) * 1099511628211ull;
+            key = (key ^ static_cast<uint64_t>(va.offset)) * 1099511628211ull;
+            key = (key ^ static_cast<uint64_t>(va.stepRate)) * 1099511628211ull;
         }
     }
 
-    // 1. In-memory ISA cache (~100 ns)
-    {
-        std::lock_guard<std::mutex> g(_isaCacheMutex);
-        auto it = _isaCache.find(key);
-        if (it != _isaCache.end() && it->second.codeBo) {
-            out = it->second.shader;
-            *boOut = it->second.codeBo;
+    // 1. In-memory ISA cache and per-key compile de-duplication. Compilation stays
+    // parallel across distinct keys while callers for one key share its cache fill.
+    std::shared_ptr<PhxCompileFlight> compileFlight;
+    for (;;) {
+        std::unique_lock<std::mutex> lock(_isaCacheMutex);
+        auto cached = _isaCache.find(key);
+        if (cached != _isaCache.end() && cached->second.codeBo) {
+            _isaMemoryHitCount.fetch_add(1, std::memory_order_relaxed);
+            out = cached->second.shader;
+            *boOut = cached->second.codeBo;
             return YES;
         }
+        auto active = _compileFlights.find(key);
+        if (active != _compileFlights.end()) {
+            _isaCompileWaitCount.fetch_add(1, std::memory_order_relaxed);
+            compileFlight = active->second;
+            compileFlight->completed.wait(lock, [&] { return compileFlight->done; });
+            if (!compileFlight->succeeded) {
+                if (error) {
+                    *error = compileFlight->error ?: [NSError errorWithDomain:@"PhxMTLDriver" code:13
+                        userInfo:@{NSLocalizedDescriptionKey: @"Concurrent shader compilation failed"}];
+                }
+                return NO;
+            }
+            compileFlight.reset();
+            continue;
+        }
+        compileFlight = std::make_shared<PhxCompileFlight>();
+        _compileFlights.emplace(key, compileFlight);
+        break;
     }
+    PhxCompileFlightPublisher publishCompileCompletion{
+        &_isaCacheMutex, &_compileFlights, key, compileFlight
+    };
 
     // 2. Persistent on-disk ISA cache (<0.1 ms, skips LLVM bitcode parsing + NIR + ACO!)
     const char *dumpDir = phxDumpDir();
     if (!dumpDir && phxLoadDiskIsa(key, out)) {
+        _isaDiskHitCount.fetch_add(1, std::memory_order_relaxed);
         PhxMTLPluginBuffer *codeBo = [PhxMTLPluginBuffer new];
         codeBo->_dev = self;
         codeBo->_length = out.code.size() * 4u;
@@ -6116,6 +6231,7 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
                 _isaCache[key] = CachedIsaEntry{ out, codeBo };
             }
             *boOut = codeBo;
+            publishCompileCompletion.succeeded = true;
             return YES;
         }
     }
@@ -6128,6 +6244,7 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
     if (!extractFunctionAirModule(fn, mod, funcIdx, dummyKey, err)) {
         if (error) *error = [NSError errorWithDomain:@"PhxMTLDriver" code:10
                                             userInfo:@{NSLocalizedDescriptionKey: @(err.c_str())}];
+        publishCompileCompletion.error = error ? *error : nil;
         return NO;
     }
 
@@ -6195,8 +6312,10 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
                mod.functions[funcIdx].name.c_str(), err.c_str());
         if (error) *error = [NSError errorWithDomain:@"PhxMTLDriver" code:11
                                             userInfo:@{NSLocalizedDescriptionKey: @(err.c_str())}];
+        publishCompileCompletion.error = error ? *error : nil;
         return NO;
     }
+    _isaCompileCount.fetch_add(1, std::memory_order_relaxed);
     os_log_info(OS_LOG_DEFAULT, "PhxMTL compile OK fn=%{public}s st=%d isa=%zuB vgpr=%u scr=%uB dt=%lluus",
                 mod.functions[funcIdx].name.c_str(), (int)mod.functions[funcIdx].stage, out.code.size() * 4u,
                 out.numVgprs, out.scratchBytesPerWave, (unsigned long long)out.compileUs);
@@ -6225,6 +6344,7 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
                  cpuPtrOut:&codeBo->_cpuPtr actualSizeOut:&codeBo->_allocSize]) {
         if (error) *error = [NSError errorWithDomain:@"PhxMTLDriver" code:12
                                             userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate shader ISA BO"}];
+        publishCompileCompletion.error = error ? *error : nil;
         return NO;
     }
     std::memcpy(codeBo->_cpuPtr, out.code.data(), out.code.size() * 4u);
@@ -6233,6 +6353,7 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
         _isaCache[key] = CachedIsaEntry{ out, codeBo };
     }
     *boOut = codeBo;
+    publishCompileCompletion.succeeded = true;
     return YES;
 }
 

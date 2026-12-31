@@ -107,6 +107,15 @@ struct PhxDispPerfStats {
     uint64_t submits;
 };
 
+struct PhxDispOtgPhase {
+    uint32_t vCount;
+    uint32_t vTotal;
+    uint32_t vBlankStart;
+    uint32_t vBlankEnd;
+    uint32_t frameCount;
+    uint32_t exactMilliHz;
+};
+
 // ---- PhxAMDFramebuffer --------------------------------------------------------------------------
 // Class name intentionally contains "AMD" so macOS CoreDisplay::GetGPUVendorForFramebufferService
 // identifies our Radeon 780M framebuffer as an AMD GPU and enables IOPresentment + CompositorMetal.

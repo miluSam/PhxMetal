@@ -30,6 +30,8 @@ static int gPhxDispLidState = 1; // 1=open, 0=closed (PNP0C0D _LID)
 static int gPhxDispLidAction = 2; // 0=off, 1=clamshell low-power sleep, 2=clamshell sleep + auto lock screen (MacBook default!)
 static int gPhxDispAcPower = 1;   // 1=AC power, 0=Battery (ACPI0003 _PSR)
 static int gPhxDispRealEdid = 0;  // 0=dynamic timing+gamut PHX EDID (preserves HiDPI), 1=raw hardware EDID
+static int gPhxDispVblPll = 1;    // 1=DCN 3.1.4 hardware OTG0 scanline-phase-locked VBL PLL
+static int gPhxDispVblErrUs = 0;  // Last measured VBL-to-hardware-VBlank phase error (microseconds)
 static bool gPhxDispSysctlReg = false;
 static PhxAcpiHotkeys *gPhxHotkeysInst = nullptr;
 static PhxHotkeyHID *gPhxHidInst = nullptr;
@@ -72,6 +74,8 @@ SYSCTL_INT(_debug, OID_AUTO, phxdisp_lid_state, CTLFLAG_RD, &gPhxDispLidState, 0
 SYSCTL_INT(_debug, OID_AUTO, phxdisp_lid_action, CTLFLAG_RW, &gPhxDispLidAction, 0, "PhxDisplay lid-close action (0=off, 1=sleep, 2=sleep+lock)");
 SYSCTL_INT(_debug, OID_AUTO, phxdisp_ac_power, CTLFLAG_RD, &gPhxDispAcPower, 0, "PhxDisplay AC power state (1=AC, 0=Battery)");
 SYSCTL_INT(_debug, OID_AUTO, phxdisp_real_edid, CTLFLAG_RW, &gPhxDispRealEdid, 0, "PhxDisplay raw hardware EDID passthrough toggle");
+SYSCTL_INT(_debug, OID_AUTO, phxdisp_vbl_pll, CTLFLAG_RW, &gPhxDispVblPll, 0, "PhxDisplay hardware OTG0 scanline-locked VBL PLL enable");
+SYSCTL_INT(_debug, OID_AUTO, phxdisp_vbl_err_us, CTLFLAG_RD, &gPhxDispVblErrUs, 0, "PhxDisplay VBL-to-HW-VBlank phase error (us)");
 SYSCTL_PROC(_debug, OID_AUTO, phxdisp_test_key, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY,
             nullptr, 0, phxDispTestKeySysctl, "I", "PhxDisplay HID hotkey test (1=Br+,2=Br-,3=Mute,4=Vol+,5=Vol-,6=Lock)");
 SYSCTL_PROC(_debug, OID_AUTO, phxdisp_test_lid, CTLTYPE_INT | CTLFLAG_RW,
@@ -715,11 +719,59 @@ void PhxAMDFramebuffer::handleVblTick() {
         }
     }
     if (vblTimer_ && vblPeriodAbs_) {
-        nextVblAbs_ += vblPeriodAbs_;
-        // Re-anchor cleanly if delayed by > 2 frames (e.g. after system sleep/wake)
-        if (nextVblAbs_ <= now || (nextVblAbs_ - now) > vblPeriodAbs_ * 2ull)
-            nextVblAbs_ = now + vblPeriodAbs_;
-        vblTimer_->wakeAtTime(kIOTimeOptionsWithLeeway, nextVblAbs_, 0);
+        // Hardware scanline-phase-locked VBL PLL: read DCN 3.1.4 OTG0_STATUS_POSITION
+        // and schedule the next VBL tick directly onto the real hardware VBlank edge.
+        // Eliminates beat-frequency micro-judder and flip-wait stalls!
+        bool pllLocked = false;
+        if (powered_ && gPhxDispVblPll != 0 && gpu_) {
+            PhxDispOtgPhase ph{};
+            if (gpu_->callPlatformFunction("PhxReadOtgPhase", false, &ph, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
+                ph.vTotal >= 480u && ph.vTotal <= 8192u && ph.vBlankStart < ph.vTotal &&
+                ph.exactMilliHz >= 23000u && ph.exactMilliHz <= 360000u) {
+                const uint64_t hwFrameNs = 1000000000000ull / ph.exactMilliHz;
+                const uint32_t activeIdx = (currentMode_ >= 1 && static_cast<uint32_t>(currentMode_) <= modeCount_)
+                                               ? static_cast<uint32_t>(currentMode_ - 1) : 0u;
+                const uint32_t modeHz = modes_[activeIdx].refreshHz ? modes_[activeIdx].refreshHz : 60u;
+                const uint32_t div = (modeHz <= 65u && ph.exactMilliHz >= 100000u) ? 2u : 1u;
+                const uint64_t effPeriodNs = hwFrameNs * div;
+                nanoseconds_to_absolutetime(effPeriodNs, &vblPeriodAbs_);
+
+                // Signed distance from vBlankStart at tick arrival (for telemetry)
+                int32_t errLines = static_cast<int32_t>(ph.vCount) - static_cast<int32_t>(ph.vBlankStart);
+                const int32_t halfVt = static_cast<int32_t>(ph.vTotal / 2u);
+                if (errLines > halfVt) errLines -= static_cast<int32_t>(ph.vTotal);
+                if (errLines < -halfVt) errLines += static_cast<int32_t>(ph.vTotal);
+                gPhxDispVblErrUs = static_cast<int>((static_cast<int64_t>(errLines) * static_cast<int64_t>(hwFrameNs)) /
+                                                    (static_cast<int64_t>(ph.vTotal) * 1000ll));
+
+                // Scanlines remaining until the NEXT hardware vBlankStart edge
+                uint32_t linesToVbl = (ph.vBlankStart >= ph.vCount)
+                                          ? (ph.vBlankStart - ph.vCount)
+                                          : (ph.vTotal - ph.vCount + ph.vBlankStart);
+                // If we arrived just before or right on vBlankStart, target next frame (never double-fire)
+                if (linesToVbl < (ph.vTotal / 4u))
+                    linesToVbl += ph.vTotal;
+
+                uint64_t delayNs = (static_cast<uint64_t>(linesToVbl) * hwFrameNs) / ph.vTotal;
+                if (div > 1u) delayNs += hwFrameNs * (div - 1u);
+                const uint64_t minNs = effPeriodNs / 2u;
+                const uint64_t maxNs = effPeriodNs + hwFrameNs;
+                if (delayNs < minNs) delayNs = minNs;
+                if (delayNs > maxNs) delayNs = maxNs;
+
+                uint64_t delayAbs = 0;
+                nanoseconds_to_absolutetime(delayNs, &delayAbs);
+                nextVblAbs_ = now + delayAbs;
+                vblTimer_->wakeAtTime(kIOTimeOptionsWithLeeway, nextVblAbs_, 0);
+                pllLocked = true;
+            }
+        }
+        if (!pllLocked) {
+            nextVblAbs_ += vblPeriodAbs_;
+            if (nextVblAbs_ <= now || (nextVblAbs_ - now) > vblPeriodAbs_ * 2ull)
+                nextVblAbs_ = now + vblPeriodAbs_;
+            vblTimer_->wakeAtTime(kIOTimeOptionsWithLeeway, nextVblAbs_, 0);
+        }
     }
 }
 
@@ -2142,6 +2194,8 @@ bool PhxDisplayController::start(IOService *provider) {
         sysctl_register_oid(&sysctl__debug_phxdisp_lid_action);
         sysctl_register_oid(&sysctl__debug_phxdisp_ac_power);
         sysctl_register_oid(&sysctl__debug_phxdisp_real_edid);
+        sysctl_register_oid(&sysctl__debug_phxdisp_vbl_pll);
+        sysctl_register_oid(&sysctl__debug_phxdisp_vbl_err_us);
         sysctl_register_oid(&sysctl__debug_phxdisp_test_key);
         sysctl_register_oid(&sysctl__debug_phxdisp_test_lid);
         gPhxDispSysctlReg = true;
@@ -2258,6 +2312,8 @@ void PhxDisplayController::stop(IOService *provider) {
     if (gPhxDispSysctlReg) {
         sysctl_unregister_oid(&sysctl__debug_phxdisp_test_lid);
         sysctl_unregister_oid(&sysctl__debug_phxdisp_test_key);
+        sysctl_unregister_oid(&sysctl__debug_phxdisp_vbl_err_us);
+        sysctl_unregister_oid(&sysctl__debug_phxdisp_vbl_pll);
         sysctl_unregister_oid(&sysctl__debug_phxdisp_real_edid);
         sysctl_unregister_oid(&sysctl__debug_phxdisp_ac_power);
         sysctl_unregister_oid(&sysctl__debug_phxdisp_lid_action);

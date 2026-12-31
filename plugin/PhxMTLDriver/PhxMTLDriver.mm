@@ -620,6 +620,7 @@ struct PhxPooledBo {
     __weak PhxMTLPluginDevice *_dev;
     PhxMTLPluginBuffer *_backing;
     PhxMTLPluginTexture *_parentTexture;
+    BOOL _isBufferBacked;
     IOSurfaceRef _iosurface;
     NSUInteger _iosurfacePlane;
     NSUInteger _bufferOffset;
@@ -1021,6 +1022,7 @@ struct PhxPooledBo {
     PhxMTLPluginTexture *t = [PhxMTLPluginTexture new];
     t->_dev = _dev;
     t->_backing = self;
+    t->_isBufferBacked = YES;
     t->_bufferOffset = offset;
     t->_textureType = desc.textureType;
     t->_pixelFormat = desc.pixelFormat;
@@ -3780,10 +3782,10 @@ struct PhxCmdOp {
     const uint32_t stgPitchPx = stgBpr / bpp;
     const size_t stgBytes = static_cast<size_t>(stgBpr) * totalH;
 
-    // Reuse persistent per-texture staging BO (eliminates per-frame BO alloc/free churn)
-    // while ALWAYS uploading fresh data inside _ops (Metal GPU renders to IOSurface do NOT bump IOSurfaceGetSeed!).
+    // Reuse persistent per-texture staging BO for all 2D textures <= 64 MiB
+    // (eliminates per-frame BO alloc/free & GPUVM TLB flush churn).
     PhxMTLPluginBuffer *stg = nil;
-    if (!writable && tex->_iosurface && tex->_textureType == MTLTextureType2D) {
+    if (tex->_textureType == MTLTextureType2D && stgBytes <= 64u * 1024u * 1024u) {
         if (!tex->_cachedStageBo || tex->_cachedStageBo->_length < stgBytes) {
             PhxMTLPluginBuffer *cbo = [PhxMTLPluginBuffer new];
             cbo->_dev = _dev;
@@ -3793,6 +3795,7 @@ struct PhxCmdOp {
                          cpuPtrOut:&cbo->_cpuPtr actualSizeOut:&cbo->_allocSize])
                 return nullptr;
             tex->_cachedStageBo = cbo;
+            tex->_cachedStageValid = NO;
         }
         stg = tex->_cachedStageBo;
     } else {
@@ -3806,22 +3809,30 @@ struct PhxCmdOp {
     }
     [_retainedObjects addObject:stg];
     [_retainedObjects addObject:tex];
-    // For huge read-only CPU-decoded YCbCr video planes (pf=20/60, >= 2 MiB), skip redundant 40-60 MB
-    // CPU memcpy when IOSurfaceGetSeed is unchanged (CVPixelBufferUnlockBaseAddress bumps seed).
+    // 1. For huge read-only CPU-decoded YCbCr video planes (pf=20/60, >= 2 MiB), skip redundant
+    //    CPU memcpy when IOSurfaceGetSeed is unchanged (CVPixelBufferUnlockBaseAddress bumps seed).
+    // 2. For standalone read-only non-IOSurface, non-buffer-backed 2D textures (UI icons, SF Symbols,
+    //    glyph atlases, CoreImage LUTs), skip redundant per-frame CPU memcpy whenever replaceRegion:
+    //    and GPU writes have not invalidated _cachedStageValid!
     const bool isLargeYcbcr = (!writable && tex->_iosurface && tex->_textureType == MTLTextureType2D &&
                                stgBytes >= 2u * 1024u * 1024u &&
                                (tex->_pixelFormat == MTLPixelFormatR16Unorm ||
                                 tex->_pixelFormat == MTLPixelFormatRG16Unorm));
+    const bool isStaticCpuTex = (!writable && !tex->_iosurface && !tex->_isBufferBacked &&
+                                 !tex->_parentTexture && !tex->_heap &&
+                                 tex->_textureType == MTLTextureType2D && stgBytes <= 64u * 1024u * 1024u);
     const uint32_t curSeed = isLargeYcbcr ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
-    const bool seedCacheHit = (isLargeYcbcr && tex->_cachedStageValid &&
-                               tex->_cachedStageBo == stg && tex->_cachedStageSeed == curSeed &&
-                               _writtenBackings.find(bk) == _writtenBackings.end());
-    const BOOL skipInitialUpload = seedCacheHit ||
+    const bool stageCacheHit = (tex->_cachedStageValid && tex->_cachedStageBo == stg &&
+                                _writtenBackings.find(bk) == _writtenBackings.end() &&
+                                ((isLargeYcbcr && tex->_cachedStageSeed == curSeed) || isStaticCpuTex));
+    const BOOL skipInitialUpload = stageCacheHit ||
                                    (writable && (tex->_usage & MTLTextureUsageShaderWrite) != 0 &&
                                     (tex->_usage & (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) == 0);
     if (!skipInitialUpload) {
         if (isLargeYcbcr) {
             tex->_cachedStageSeed = curSeed;
+            tex->_cachedStageValid = YES;
+        } else if (isStaticCpuTex) {
             tex->_cachedStageValid = YES;
         }
         auto doStageCopy = [tex, stg, stgBpr, bpp, totalH]() {
@@ -4079,12 +4090,30 @@ struct PhxCmdOp {
             const uint32_t bpp = rt->_fmtInfo.bytesPerPixel ?: 4u;
             const uint32_t stgBpr = static_cast<uint32_t>((rtW * bpp + 255u) & ~255u);
             const size_t stgBytes = static_cast<size_t>(stgBpr) * rtH;
-            PhxMTLPluginBuffer *stg = [PhxMTLPluginBuffer new];
-            stg->_dev = _dev;
-            stg->_length = stgBytes;
-            stg->_options = MTLResourceStorageModeShared;
-            if ([_dev allocBoSize:stgBytes executable:NO zero:NO handleOut:&stg->_handle gpuVaOut:&stg->_gpuAddress
-                        cpuPtrOut:&stg->_cpuPtr actualSizeOut:&stg->_allocSize]) {
+            PhxMTLPluginBuffer *stg = nil;
+            BOOL stgOk = NO;
+            if (rt->_textureType == MTLTextureType2D && lvl == 0 && stgBytes <= 64u * 1024u * 1024u) {
+                if (!rt->_cachedStageBo || rt->_cachedStageBo->_length < stgBytes) {
+                    PhxMTLPluginBuffer *cbo = [PhxMTLPluginBuffer new];
+                    cbo->_dev = _dev;
+                    cbo->_length = stgBytes;
+                    cbo->_options = MTLResourceStorageModeShared;
+                    if ([_dev allocBoSize:stgBytes executable:NO zero:NO handleOut:&cbo->_handle gpuVaOut:&cbo->_gpuAddress
+                                cpuPtrOut:&cbo->_cpuPtr actualSizeOut:&cbo->_allocSize]) {
+                        rt->_cachedStageBo = cbo;
+                    }
+                }
+                stg = rt->_cachedStageBo;
+                stgOk = (stg != nil);
+            } else {
+                stg = [PhxMTLPluginBuffer new];
+                stg->_dev = _dev;
+                stg->_length = stgBytes;
+                stg->_options = MTLResourceStorageModeShared;
+                stgOk = [_dev allocBoSize:stgBytes executable:NO zero:NO handleOut:&stg->_handle gpuVaOut:&stg->_gpuAddress
+                                cpuPtrOut:&stg->_cpuPtr actualSizeOut:&stg->_allocSize];
+            }
+            if (stgOk) {
                 enc->_cbStagingBo[m] = stg;
                 enc->_cbStagingBpr[m] = stgBpr;
                 enc->_cbStagingPitchPx[m] = stgBpr / bpp;

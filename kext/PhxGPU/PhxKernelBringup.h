@@ -746,10 +746,24 @@ bool PhxGPUDevice::bringupMesQueues() {
 
 // ---- Stage A3: DMCUB + 4-Lane eDP 120 Hz (phxedp120.c) ---------------------------------------------------
 uint32_t PhxGPUDevice::measureOtgMilliHz(uint32_t ms) const {
-    const uint32_t f0 = rdReg(phxkb::kRegOtg0Frame) & 0xFFFFFFu;
+    // Synchronize both start and end timestamps to exact OTG0_FRAME_COUNT edges
+    // to eliminate +/-1 integer-frame quantization error (3.3 Hz jitter -> < 0.03 Hz).
+    uint32_t fInit = rdReg(phxkb::kRegOtg0Frame) & 0xFFFFFFu;
+    uint32_t f0 = fInit;
+    for (int i = 0; i < 2500; i++) {
+        f0 = rdReg(phxkb::kRegOtg0Frame) & 0xFFFFFFu;
+        if (f0 != fInit) break;
+        IODelay(10);
+    }
     const uint64_t t0 = mach_absolute_time();
     IOSleep(ms);
-    const uint32_t f1 = rdReg(phxkb::kRegOtg0Frame) & 0xFFFFFFu;
+    const uint32_t fMid = rdReg(phxkb::kRegOtg0Frame) & 0xFFFFFFu;
+    uint32_t f1 = fMid;
+    for (int i = 0; i < 2500; i++) {
+        f1 = rdReg(phxkb::kRegOtg0Frame) & 0xFFFFFFu;
+        if (f1 != fMid) break;
+        IODelay(10);
+    }
     const uint64_t t1 = mach_absolute_time();
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(t1 - t0, &ns);
@@ -810,7 +824,11 @@ int PhxGPUDevice::auxI2cXfer(uint8_t cmd, uint32_t addr, uint8_t *data, uint32_t
     const bool isWrite = ((cmd & 0x3u) == 0u); // 0x0=I2C_WRITE, 0x4=I2C_WRITE|MOT
     if (len > 16u) return -1;
 
-    for (int retry = 0; retry < 12; retry++) {
+    // Ensure AUX0 engine is enabled before attempting I2C-over-AUX transactions
+    const uint32_t auxCtl = rdReg(phxkb::kAux0);
+    if (!(auxCtl & 1u)) wrReg(phxkb::kAux0, auxCtl | 1u);
+
+    for (int retry = 0; retry < 24; retry++) {
         wrReg(phxkb::kAux0 + phxkb::kAuxArb, rdReg(phxkb::kAux0 + phxkb::kAuxArb) | (1u << 16));
         wrReg(phxkb::kAux0 + phxkb::kAuxIrq, rdReg(phxkb::kAux0 + phxkb::kAuxIrq) | 2u);
         for (int i = 0; i < 100 && (rdReg(phxkb::kAux0 + phxkb::kAuxStatus) & 1u); i++) IODelay(100);
@@ -843,7 +861,7 @@ int PhxGPUDevice::auxI2cXfer(uint8_t cmd, uint32_t addr, uint8_t *data, uint32_t
             } else if ((rep & 0xCu) == 0x8u || (rep & 0x3u) == 0x2u) { // I2C_DEFER or AUX_DEFER
                 wrReg(phxkb::kAux0 + phxkb::kAuxIrq, rdReg(phxkb::kAux0 + phxkb::kAuxIrq) | 2u);
                 wrReg(phxkb::kAux0 + phxkb::kAuxArb, rdReg(phxkb::kAux0 + phxkb::kAuxArb) | (1u << 17));
-                IODelay(600);
+                IODelay(800);
                 continue;
             }
         }

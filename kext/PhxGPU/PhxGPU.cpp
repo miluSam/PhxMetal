@@ -42,6 +42,7 @@ static int gPhxErr      = 0;
 static int gPhxErrVal   = 0;
 static int gPhxHangs    = 0;
 static int gPhxEdpMhz   = 0;
+static int gPhxEdidBytes = 0;
 static int gPhxVcnReady = 0;
 static int gPhxFlips    = 0;
 static int gPhxDcnGart  = 0;
@@ -138,6 +139,7 @@ SYSCTL_INT(_debug, OID_AUTO, phxgpu_err,       CTLFLAG_RD, &gPhxErr,      0, "Ph
 SYSCTL_INT(_debug, OID_AUTO, phxgpu_err_val,   CTLFLAG_RD, &gPhxErrVal,   0, "PhxGPU bring-up sub-step error value");
 SYSCTL_INT(_debug, OID_AUTO, phxgpu_hangs,     CTLFLAG_RD, &gPhxHangs,    0, "PhxGPU ring fence timeouts");
 SYSCTL_INT(_debug, OID_AUTO, phxgpu_edp_mhz,   CTLFLAG_RD, &gPhxEdpMhz,   0, "PhxGPU measured eDP refresh (milliHz)");
+SYSCTL_INT(_debug, OID_AUTO, phxgpu_edid_bytes, CTLFLAG_RD, &gPhxEdidBytes, 0, "PhxGPU real AUX EDID bytes read (0/128/256)");
 SYSCTL_INT(_debug, OID_AUTO, phxgpu_vcn_ready, CTLFLAG_RD, &gPhxVcnReady, 0, "PhxGPU VCN 4.0.2 ready flag");
 SYSCTL_INT(_debug, OID_AUTO, phxgpu_flips,     CTLFLAG_RD, &gPhxFlips,    0, "PhxGPU zero-copy scanout flips");
 SYSCTL_INT(_debug, OID_AUTO, phxgpu_dcn_gart,  CTLFLAG_RD, &gPhxDcnGart,  0, "PhxGPU DCN GART MMMC_VM_FB_OFFSET telemetry");
@@ -342,6 +344,7 @@ bool PhxGPUDevice::start(IOService *provider) {
     sysctl_register_oid(&sysctl__debug_phxgpu_err_val);
     sysctl_register_oid(&sysctl__debug_phxgpu_hangs);
     sysctl_register_oid(&sysctl__debug_phxgpu_edp_mhz);
+    sysctl_register_oid(&sysctl__debug_phxgpu_edid_bytes);
     sysctl_register_oid(&sysctl__debug_phxgpu_vcn_ready);
     sysctl_register_oid(&sysctl__debug_phxgpu_flips);
     sysctl_register_oid(&sysctl__debug_phxgpu_dcn_gart);
@@ -403,6 +406,7 @@ void PhxGPUDevice::stop(IOService *provider) {
     sysctl_unregister_oid(&sysctl__debug_phxgpu_err_val);
     sysctl_unregister_oid(&sysctl__debug_phxgpu_hangs);
     sysctl_unregister_oid(&sysctl__debug_phxgpu_edp_mhz);
+    sysctl_unregister_oid(&sysctl__debug_phxgpu_edid_bytes);
     sysctl_unregister_oid(&sysctl__debug_phxgpu_vcn_ready);
     sysctl_unregister_oid(&sysctl__debug_phxgpu_flips);
     if (gPhxGpuInst == this) gPhxGpuInst = nullptr;
@@ -590,6 +594,11 @@ IOReturn PhxGPUDevice::callPlatformFunction(const OSSymbol *functionName, bool w
             if (!out) return kIOReturnBadArgument;
             getPerfStats(*out);
             return kIOReturnSuccess;
+        }
+        if (functionName->isEqualTo("PhxReadOtgPhase")) {
+            PhxOtgPhaseOut *out = static_cast<PhxOtgPhaseOut *>(param1);
+            if (!out) return kIOReturnBadArgument;
+            return readOtgPhase(*out) ? kIOReturnSuccess : kIOReturnNotReady;
         }
         if (functionName->isEqualTo("PhxOpenClient")) {
             struct OpenReq {
@@ -1533,11 +1542,11 @@ bool PhxGPUDevice::readAuxEdid(uint8_t edidOut[256], uint32_t &bytesOut) const {
     if (!mmioVirt_ || !edidOut) return false;
     static const uint8_t kEdidHdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
 
-    // Retry up to 3 times with initial I2C-over-AUX STOP to clear any stale UEFI GOP AUX state
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    // Retry up to 4 times with I2C STOP + adaptive <=8B chunking (eDP 1.4 TCONs often return short ACKs!)
+    for (int attempt = 0; attempt < 4; ++attempt) {
         bzero(edidOut, 256);
         (void)auxI2cXfer(0x0u, 0x50u, nullptr, 0u);
-        IODelay(200);
+        IODelay(300);
 
         uint8_t zeroOff = 0u;
         if (auxI2cXfer(0x4u, 0x50u, &zeroOff, 1u) < 0) {
@@ -1546,13 +1555,18 @@ bool PhxGPUDevice::readAuxEdid(uint8_t edidOut[256], uint32_t &bytesOut) const {
             continue;
         }
         bool blk0Ok = true;
-        for (uint32_t off = 0; off < 128u; off += 16u) {
-            if (auxI2cXfer(0x5u, 0x50u, edidOut + off, 16u) < 16) {
+        uint32_t off = 0u;
+        uint32_t guard = 0u;
+        while (off < 128u && guard++ < 64u) {
+            const uint32_t reqLen = ((128u - off) > 8u) ? 8u : (128u - off);
+            const int got = auxI2cXfer(0x5u, 0x50u, edidOut + off, reqLen);
+            if (got <= 0) {
                 blk0Ok = false;
                 break;
             }
+            off += static_cast<uint32_t>(got);
         }
-        if (!blk0Ok || memcmp(edidOut, kEdidHdr, 8) != 0) {
+        if (!blk0Ok || off < 128u || memcmp(edidOut, kEdidHdr, 8) != 0) {
             (void)auxI2cXfer(0x0u, 0x50u, nullptr, 0u);
             IOSleep(10);
             continue;
@@ -1569,14 +1583,19 @@ bool PhxGPUDevice::readAuxEdid(uint8_t edidOut[256], uint32_t &bytesOut) const {
         // If EDID advertises >=1 extension block (CEA-861 or DisplayID for 120/144/165Hz), read Block 1 too!
         if (edidOut[126] >= 1u) {
             bool extOk = true;
-            for (uint32_t off = 128u; off < 256u; off += 16u) {
-                const uint8_t cmd = (off + 16u < 256u) ? 0x5u : 0x1u;
-                if (auxI2cXfer(cmd, 0x50u, edidOut + off, 16u) < 16) {
+            uint32_t eoff = 128u;
+            uint32_t eguard = 0u;
+            while (eoff < 256u && eguard++ < 64u) {
+                const uint32_t reqLen = ((256u - eoff) > 8u) ? 8u : (256u - eoff);
+                const uint8_t cmd = (eoff + reqLen < 256u) ? 0x5u : 0x1u;
+                const int got = auxI2cXfer(cmd, 0x50u, edidOut + eoff, reqLen);
+                if (got <= 0) {
                     extOk = false;
                     break;
                 }
+                eoff += static_cast<uint32_t>(got);
             }
-            if (extOk) {
+            if (extOk && eoff >= 256u) {
                 uint8_t esum = 0;
                 for (int i = 128; i < 256; i++) esum += edidOut[i];
                 if (esum == 0) bytesOut = 256u;
@@ -1586,8 +1605,10 @@ bool PhxGPUDevice::readAuxEdid(uint8_t edidOut[256], uint32_t &bytesOut) const {
         } else {
             (void)auxI2cXfer(0x0u, 0x50u, nullptr, 0u);
         }
+        gPhxEdidBytes = static_cast<int>(bytesOut);
         return true;
     }
+    gPhxEdidBytes = 0;
     return false;
 }
 
@@ -1867,6 +1888,20 @@ void PhxGPUDevice::getPerfStats(PhxPerfStatsOut &out) {
 
 uint32_t PhxGPUDevice::readOtgFrameCount() const {
     return rdReg(phxhw::kRegOtg0FrameCount) & 0xFFFFFFu;
+}
+
+bool PhxGPUDevice::readOtgPhase(PhxOtgPhaseOut &out) const {
+    if (!mmioVirt_) return false;
+    const uint32_t pos = rdReg(phxhw::kRegOtg0StatusPosition);
+    const uint32_t vt  = (rdReg(phxhw::kRegOtg0VTotal) & 0x7FFFu) + 1u;
+    const uint32_t vb  = rdReg(phxhw::kRegOtg0VBlankStartEnd);
+    out.vCount       = pos & 0x7FFFu;
+    out.vTotal       = vt;
+    out.vBlankStart  = vb & 0x7FFFu;
+    out.vBlankEnd    = (vb >> 16) & 0x7FFFu;
+    out.frameCount   = rdReg(phxhw::kRegOtg0FrameCount) & 0xFFFFFFu;
+    out.exactMilliHz = display_.millihz ? display_.millihz : (display_.maxHz * 1000u);
+    return (vt >= 480u && vt <= 8192u);
 }
 
 void PhxGPUDevice::getDisplayState(PhxDisplayState &out) const {

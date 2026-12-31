@@ -87,6 +87,15 @@ struct PhxPerfStatsOut {
     uint64_t submits;
 };
 
+struct PhxOtgPhaseOut {
+    uint32_t vCount;
+    uint32_t vTotal;
+    uint32_t vBlankStart;
+    uint32_t vBlankEnd;
+    uint32_t frameCount;
+    uint32_t exactMilliHz;
+};
+
 // Primary PCI GPU Driver (matches AMD Phoenix 1002:15bf / 15c8 / 164e / 1900)
 class PhxGPUDevice : public IOService {
     OSDeclareDefaultStructors(PhxGPUDevice)
@@ -154,6 +163,7 @@ public:
                              bool waitVsync, uint64_t *frameOut);
     void     getDisplayState(PhxDisplayState &out) const;
     uint32_t readOtgFrameCount() const;
+    bool     readOtgPhase(PhxOtgPhaseOut &out) const;
 
     // DCN 3.1.4 eDP hardware backlight (PWM or DPCD AUX auto-detected) & Night Shift / ColorSync gamut matrix
     void     initBacklight();

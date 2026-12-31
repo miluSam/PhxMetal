@@ -133,6 +133,7 @@ static constexpr uint32_t kRegOtg0HSyncA           = kDcnSeg2 + 0x1B2Cu; // 0x4F
 static constexpr uint32_t kRegOtg0VTotal           = kDcnSeg2 + 0x1B2Fu; // 0x4FEF ([14:0]=V_TOTAL-1)
 static constexpr uint32_t kRegOtg0VBlankStartEnd   = kDcnSeg2 + 0x1B36u; // 0x4FF6 ([14:0]=START, [30:16]=END)
 static constexpr uint32_t kRegOtg0VSyncA           = kDcnSeg2 + 0x1B37u; // 0x4FF7
+static constexpr uint32_t kRegOtg0StatusPosition   = kDcnSeg2 + 0x1B4Au; // 0x500A ([14:0]=VERT_COUNT, [30:16]=HORZ_COUNT)
 static constexpr uint32_t kRegOtg0FrameCount       = kDcnSeg2 + 0x1B4Cu; // 0x500C
 static constexpr uint32_t kRegOtg0MasterUpdateLock = kDcnSeg2 + 0x1B8Au; // 0x504A
 // DCN 3.1.4 PWRSEQ0 eDP Panel Power Sequencer & Backlight PWM registers (dcn_3_1_4_offset.h, BASE_IDX=2)

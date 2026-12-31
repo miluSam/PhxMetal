@@ -32,7 +32,8 @@ namespace {
 
 static uint64_t nowUs() {
     static mach_timebase_info_data_t tb = {};
-    if (!tb.denom) mach_timebase_info(&tb);
+    static std::once_flag tbOnce;
+    std::call_once(tbOnce, []() { mach_timebase_info(&tb); });
     return (mach_absolute_time() * tb.numer / tb.denom) / 1000ull;
 }
 
@@ -3049,8 +3050,10 @@ bool compileAirToAco(const air::AirFunction &fn,
                      const CompileOptions &opts,
                      CompiledShader &out,
                      std::string &errOut) {
-    static std::mutex sCompileMutex;
-    std::lock_guard<std::mutex> compileLock(sCompileMutex);
+    // One-time thread-safe Mesa GLSL/NIR type table init; after this NIR + ACO compile
+    // completely in parallel across all CPU cores with zero global lock contention!
+    static std::once_flag sMesaInitOnce;
+    std::call_once(sMesaInitOnce, []() { glsl_type_singleton_init_or_ref(); });
     const uint64_t t0 = nowUs();
 
     // 1. Setup GFX1103 (Phoenix / Radeon 780M) target info

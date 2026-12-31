@@ -494,11 +494,13 @@ struct PhxPooledBo {
     bool _mipDownTried;
     dispatch_queue_t _execQueue;
     dispatch_queue_t _waitQueue;
+    dispatch_queue_t _compileQueue;
     uint64_t _lastSubmittedSeq[PHX_RING_COUNT];
     std::atomic<uint32_t> _pendingExecCount;
 }
 - (dispatch_queue_t)phxExecQueue;
 - (dispatch_queue_t)phxWaitQueue;
+- (dispatch_queue_t)phxCompileQueue;
 - (void)waitForExecIdle;
 - (void)ensureDummyZeroBo;
 - (id)blitCopy2DPipeline;
@@ -5053,6 +5055,8 @@ struct PhxCmdOp {
     dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     _execQueue = dispatch_queue_create("com.phxmetal.submit", qattr);
     _waitQueue = dispatch_queue_create("com.phxmetal.wait", qattr);
+    dispatch_queue_attr_t cattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
+    _compileQueue = dispatch_queue_create("com.phxmetal.compile", cattr);
     for (uint32_t r = 0; r < PHX_RING_COUNT; r++) _lastSubmittedSeq[r] = 0;
     _pendingExecCount.store(0, std::memory_order_release);
     return self;
@@ -5060,6 +5064,7 @@ struct PhxCmdOp {
 
 - (dispatch_queue_t)phxExecQueue { return _execQueue; }
 - (dispatch_queue_t)phxWaitQueue { return _waitQueue; }
+- (dispatch_queue_t)phxCompileQueue { return _compileQueue; }
 - (void)waitForExecIdle {
     if (gPhxOnExecQueue) return;
     if (_execQueue && _pendingExecCount.load(std::memory_order_acquire) > 0) {
@@ -5069,6 +5074,7 @@ struct PhxCmdOp {
 }
 
 - (void)dealloc {
+    if (_compileQueue) dispatch_barrier_sync(_compileQueue, ^{});
     if (_execQueue) dispatch_sync(_execQueue, ^{});
     if (_waitQueue) dispatch_sync(_waitQueue, ^{});
     if (_conn) IOServiceClose(_conn);
@@ -6280,34 +6286,48 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                           completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
-    if (completionHandler) completionHandler(pso, err);
+    dispatch_queue_t cq = _compileQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_async(cq, ^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    });
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                     options:(MTLPipelineOption)options
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
-    NSError *err = nil;
-    MTLAutoreleasedComputePipelineReflection refl = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction options:options reflection:&refl error:&err];
-    if (completionHandler) completionHandler(pso, refl, err);
+    dispatch_queue_t cq = _compileQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_async(cq, ^{
+        NSError *err = nil;
+        MTLAutoreleasedComputePipelineReflection refl = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction options:options reflection:&refl error:&err];
+        if (completionHandler) completionHandler(pso, refl, err);
+    });
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
-    if (completionHandler) completionHandler(pso, err);
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
+    dispatch_queue_t cq = _compileQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_async(cq, ^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    });
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
-    NSError *err = nil;
-    MTLAutoreleasedComputePipelineReflection refl = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&refl error:&err];
-    if (completionHandler) completionHandler(pso, refl, err);
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
+    dispatch_queue_t cq = _compileQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_async(cq, ^{
+        NSError *err = nil;
+        MTLAutoreleasedComputePipelineReflection refl = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy options:options reflection:&refl error:&err];
+        if (completionHandler) completionHandler(pso, refl, err);
+    });
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error {
@@ -6386,18 +6406,26 @@ static phx::VertexFormat mtlVertexFormatToPhx(MTLVertexFormat f) {
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
-    NSError *err = nil;
-    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
-    if (completionHandler) completionHandler(pso, err);
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
+    dispatch_queue_t cq = _compileQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_async(cq, ^{
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    });
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                      options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
-    NSError *err = nil;
-    MTLAutoreleasedRenderPipelineReflection refl = nil;
-    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:&refl error:&err];
-    if (completionHandler) completionHandler(pso, refl, err);
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
+    dispatch_queue_t cq = _compileQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_async(cq, ^{
+        NSError *err = nil;
+        MTLAutoreleasedRenderPipelineReflection refl = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy options:options reflection:&refl error:&err];
+        if (completionHandler) completionHandler(pso, refl, err);
+    });
 }
 
 @end

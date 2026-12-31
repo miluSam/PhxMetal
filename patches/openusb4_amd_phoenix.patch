@@ -1,0 +1,535 @@
+diff --git a/Info.plist b/Info.plist
+index 566005a..4df425e 100644
+--- a/Info.plist
++++ b/Info.plist
+@@ -43,7 +43,7 @@
+ 			<key>IOClass</key>
+ 			<string>OpenUSB4</string>
+ 			<key>IOPCIMatch</key>
+-			<string>0x15d98086 0x15d28086 0x9a1b8086 0x9a1d8086 0x9a1f8086 0x9a218086 0x463e8086 0x466d8086 0xa73e8086 0xa76d8086 0x7eb28086 0x7ec28086 0x7ec38086 0xa8338086 0xa8348086 0xe3338086 0xe3348086 0xe4338086 0xe4348086 0x11348086 0x11378086</string>
++			<string>0x16681022 0x16691022 0x162e1022 0x162f1022 0x15d98086 0x15d28086 0x9a1b8086 0x9a1d8086 0x9a1f8086 0x9a218086 0x463e8086 0x466d8086 0xa73e8086 0xa76d8086 0x7eb28086 0x7ec28086 0x7ec38086 0xa8338086 0xa8348086 0xe3338086 0xe3348086 0xe4338086 0xe4348086 0x11348086 0x11378086</string>
+ 			<key>IOProbeScore</key>
+ 			<integer>1000</integer>
+ 			<key>IOProviderClass</key>
+diff --git a/OpenUSB4.cpp b/OpenUSB4.cpp
+index bf52755..8a67b09 100644
+--- a/OpenUSB4.cpp
++++ b/OpenUSB4.cpp
+@@ -223,6 +223,7 @@ bool OpenUSB4::init(OSDictionary *dict) {
+     fRingsStarted = false;
+     fUseZeroSof = true; // Match Windows Usb4HostRouter.sys (SOF=0, EOF=PDF)
+     fIsDiscrete = false;
++    fIsAmd = false;
+     fIcmMode = false;
+     fIsIcmPlatform = false;
+     fIcmOps = kUSB4IcmOpsIcl;
+@@ -476,8 +477,8 @@ void OpenUSB4::probePCIConfig() {
+     publishHexProp("Probe_PCI_CMD", cmd, 16);
+     publishHexProp("Probe_PCI_PMCSR", pmCsr, 32);
+ 
+-    // Discrete controllers (e.g. Maple Ridge) do not implement integrated ICL VS_CAP_* registers.
+-    if (!fIsDiscrete) {
++    // Discrete and AMD controllers do not implement integrated Intel ICL VS_CAP_* registers.
++    if (!fIsDiscrete && !fIsAmd) {
+         uint32_t vsCap9  = fPCIDevice->configRead32(NHI_CFG_VS_CAP_9);
+         uint32_t vsCap10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
+         uint32_t vsCap11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
+@@ -679,7 +680,10 @@ bool OpenUSB4::assertForcePower(bool enable) {
+         }
+         return true;
+     }
+-    if (fIsDiscrete) {
++    if (fIsDiscrete || fIsAmd) {
++        if (fIsAmd) {
++            setProperty("Stage2_ForcePower", "amd_usb4_swcm");
++        }
+         return true;
+     }
+     uint32_t val = fPCIDevice->configRead32(NHI_CFG_VS_CAP_22);
+@@ -721,8 +725,8 @@ bool OpenUSB4::assertForcePower(bool enable) {
+ }
+ 
+ void OpenUSB4::configureLTR() {
+-    // ICL VSEC LTR registers (VS_CAP_15/16) do not exist on discrete controllers.
+-    if (fIsDiscrete) {
++    // ICL VSEC LTR registers (VS_CAP_15/16) do not exist on discrete or AMD controllers.
++    if (fIsDiscrete || fIsAmd) {
+         return;
+     }
+     // Matches Linux icl_nhi_set_ltr()
+@@ -1034,6 +1038,52 @@ bool OpenUSB4::initControlRings() {
+     return true;
+ }
+ 
++void OpenUSB4::nhiMaskIntBits(uint32_t regIdx, uint32_t bits) {
++    if (!fBar0Base || bits == 0) {
++        return;
++    }
++    if (fIsAmd) {
++        // Standard USB4 non-auto-clear HW (Linux !QUIRK_AUTO_CLEAR_INT):
++        // W1C clear via REG_RING_INTERRUPT_MASK_CLEAR_BASE (0x38208).
++        writeMMIO32(NHI_REG_RING_INTERRUPT_MASK_CLEAR_BASE + regIdx * 4U, bits);
++    } else {
++        uint32_t off = NHI_REG_RING_INTERRUPT_BASE + regIdx * 4U;
++        uint32_t mask = readMMIO32(off);
++        writeMMIO32(off, mask & ~bits);
++    }
++}
++
++void OpenUSB4::nhiUnmaskIntBits(uint32_t regIdx, uint32_t bits) {
++    if (!fBar0Base || bits == 0) {
++        return;
++    }
++    uint32_t off = NHI_REG_RING_INTERRUPT_BASE + regIdx * 4U;
++    if (fIsAmd) {
++        // Standard USB4 W1S interrupt enable register.
++        writeMMIO32(off, bits);
++    } else {
++        uint32_t mask = readMMIO32(off);
++        writeMMIO32(off, mask | bits);
++    }
++}
++
++void OpenUSB4::nhiClearNotifyAll() {
++    if (!fBar0Base || fHopCount == 0 || fHopCount > 64) {
++        return;
++    }
++    uint32_t notifyRegs = NHI_RING_NOTIFY_REG_COUNT(fHopCount);
++    if (notifyRegs > 4U) {
++        notifyRegs = 4U;
++    }
++    for (uint32_t r = 0; r < notifyRegs; r++) {
++        if (fIsAmd) {
++            writeMMIO32(NHI_REG_RING_INT_CLEAR + r * 4U, 0xffffffffU);
++        } else {
++            (void)readMMIO32(NHI_REG_RING_NOTIFY_BASE + r * 4U);
++        }
++    }
++}
++
+ // Exact match for Linux nhi_disable_interrupts() (drivers/thunderbolt/nhi.c):
+ // mask all ring interrupt bits, then read/clear ALL notify registers.
+ void OpenUSB4::nhiDisableInterruptsHardware() {
+@@ -1042,12 +1092,13 @@ void OpenUSB4::nhiDisableInterruptsHardware() {
+     }
+     uint32_t intRegs = NHI_RING_INTERRUPT_REG_COUNT(fHopCount);
+     for (uint32_t r = 0; r < intRegs; r++) {
+-        writeMMIO32(NHI_REG_RING_INTERRUPT_BASE + r * 4U, 0);
+-    }
+-    uint32_t notifyRegs = NHI_RING_NOTIFY_REG_COUNT(fHopCount);
+-    for (uint32_t r = 0; r < notifyRegs; r++) {
+-        (void)readMMIO32(NHI_REG_RING_NOTIFY_BASE + r * 4U);
++        if (fIsAmd) {
++            writeMMIO32(NHI_REG_RING_INTERRUPT_MASK_CLEAR_BASE + r * 4U, 0xffffffffU);
++        } else {
++            writeMMIO32(NHI_REG_RING_INTERRUPT_BASE + r * 4U, 0);
++        }
+     }
++    nhiClearNotifyAll();
+     (void)readMMIO32(NHI_REG_RING_INTERRUPT_BASE); // flush posted MMIO writes
+ }
+ 
+@@ -1166,9 +1217,12 @@ bool OpenUSB4::programRing0InterruptVector() {
+     // Intel NHI has QUIRK_AUTO_CLEAR_INT: REG_DMA_MISC bit2 must be set so
+     // reading REG_RING_NOTIFY_BASE actually clears the status bits. Linux does
+     // this for every ring with an IRQ assigned, including single-MSI vector 0.
++    // Intel NHI has QUIRK_AUTO_CLEAR_INT (BIT 2); AMD/standard USB4 NHI uses
++    // REG_DMA_MISC_DISABLE_AUTO_CLEAR (BIT 17) with explicit W1C REG_RING_INT_CLEAR.
+     uint32_t dmaMisc = readMMIO32(NHI_REG_DMA_MISC);
+-    if (!(dmaMisc & NHI_REG_DMA_MISC_INT_AUTO_CLEAR)) {
+-        writeMMIO32(NHI_REG_DMA_MISC, dmaMisc | NHI_REG_DMA_MISC_INT_AUTO_CLEAR);
++    uint32_t autoBit = fIsAmd ? NHI_REG_DMA_MISC_DISABLE_AUTO_CLEAR : NHI_REG_DMA_MISC_INT_AUTO_CLEAR;
++    if (!(dmaMisc & autoBit)) {
++        writeMMIO32(NHI_REG_DMA_MISC, dmaMisc | autoBit);
+     }
+ 
+     // One INT_VEC_ALLOC dword holds 8 four-bit interrupt indices, so BAR0
+@@ -1197,9 +1251,12 @@ void OpenUSB4::programRingInterruptVector(uint32_t interruptIndex) {
+     if (!fBar0Base || interruptIndex >= 64U) {
+         return;
+     }
++    // Intel NHI has QUIRK_AUTO_CLEAR_INT (BIT 2); AMD/standard USB4 NHI uses
++    // REG_DMA_MISC_DISABLE_AUTO_CLEAR (BIT 17) with explicit W1C REG_RING_INT_CLEAR.
+     uint32_t dmaMisc = readMMIO32(NHI_REG_DMA_MISC);
+-    if (!(dmaMisc & NHI_REG_DMA_MISC_INT_AUTO_CLEAR)) {
+-        writeMMIO32(NHI_REG_DMA_MISC, dmaMisc | NHI_REG_DMA_MISC_INT_AUTO_CLEAR);
++    uint32_t autoBit = fIsAmd ? NHI_REG_DMA_MISC_DISABLE_AUTO_CLEAR : NHI_REG_DMA_MISC_INT_AUTO_CLEAR;
++    if (!(dmaMisc & autoBit)) {
++        writeMMIO32(NHI_REG_DMA_MISC, dmaMisc | autoBit);
+     }
+ 
+     uint32_t off = NHI_REG_INT_VEC_ALLOC_BASE +
+@@ -3092,6 +3149,26 @@ void OpenUSB4::discoverTRPBridges() {
+     if (!parent) {
+         return;
+     }
++    if (fIsAmd) {
++        // On AMD Phoenix/Rembrandt, NHI0 sits behind internal bridge GP19@8,3 (IOPP),
++        // while the USB4 PCIe Tunneling Root Port (GP11@3,1, 1022:14ef) is a direct child
++        // of the root PCI host bridge (AppleACPIPCI / PCI0). Walk up to the root bridge.
++        IORegistryEntry *cur = parent;
++        for (int up = 0; up < 4 && cur; up++) {
++            if (cur->metaCast("AppleACPIPCI") || cur->metaCast("IOPCIBridge")) {
++                IORegistryEntry *next = cur->getParentEntry(gIOServicePlane);
++                if (!next || (!next->metaCast("IOPCIDevice") && !next->metaCast("IOPCIBridge"))) {
++                    parent = cur;
++                    break;
++                }
++            }
++            IORegistryEntry *next = cur->getParentEntry(gIOServicePlane);
++            if (!next) {
++                break;
++            }
++            cur = next;
++        }
++    }
+ 
+     uint16_t nhiVid = fPCIDevice->configRead16(kIOPCIConfigVendorID);
+     uint16_t nhiDid = fPCIDevice->configRead16(kIOPCIConfigDeviceID);
+@@ -3576,7 +3653,7 @@ uint64_t OpenUSB4::readRouterUID(uint64_t route, uint16_t vid, uint16_t did, boo
+         }
+     }
+     if (route == 0 && fPCIDevice) {
+-        if (!fIsDiscrete) {
++        if (!fIsDiscrete && !fIsAmd) {
+             uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
+             uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
+             uint64_t uid = (static_cast<uint64_t>(c11) << 32) | c10;
+@@ -5047,7 +5124,7 @@ void OpenUSB4::publishLinkDiagnostics(const char *tag) {
+ // - Discrete controllers (Maple Ridge): no VS_CAP_10/11; Linux tb_switch_set_uuid()
+ //   derives UUID from USB4 ROUTER_CS_7..8 UID + 0xffffffff x2.
+ void OpenUSB4::initLocalHostUuid(uint16_t vid, uint16_t did) {
+-    if (fIsDiscrete) {
++    if (fIsDiscrete || fIsAmd) {
+         uint64_t hostUid = readRouterUID(0, vid, did, true);
+         // readRouterUID() packs ROUTER_CS_7 in [63:32] and ROUTER_CS_8 in [31:0];
+         // place ROUTER_CS_7 in uuid[0] and ROUTER_CS_8 in uuid[1] matching Linux
+@@ -5487,18 +5564,12 @@ void OpenUSB4::enableInterruptsHardware() {
+         return;
+     }
+     // Clear all pending notify registers before unmasking
+-    uint32_t notifyRegs = (31U + 3U * fHopCount) / 32U;
+-    for (uint32_t r = 0; r < notifyRegs; r++) {
+-        (void)readMMIO32(NHI_REG_RING_NOTIFY_BASE + r * 4);
+-    }
++    nhiClearNotifyAll();
+ 
+     // Unmask RX Ring 0 interrupt: bit index = fHopCount (TX is [0..hop-1], RX is [hop..2*hop-1])
+     uint32_t rxBit = fHopCount;
+-    uint32_t regOff = NHI_REG_RING_INTERRUPT_BASE + (rxBit / 32U) * 4U;
+-    uint32_t mask = readMMIO32(regOff);
+-    mask |= (1U << (rxBit % 32U));
+-    writeMMIO32(regOff, mask);
+-    publishHexProp("Stage2_RX0_IRQ_Mask", mask, 32);
++    nhiUnmaskIntBits(rxBit / 32U, 1U << (rxBit % 32U));
++    publishHexProp("Stage2_RX0_IRQ_Mask", readMMIO32(NHI_REG_RING_INTERRUPT_BASE + (rxBit / 32U) * 4U), 32);
+ }
+ 
+ void OpenUSB4::setRx0InterruptMask(bool enable) {
+@@ -5506,15 +5577,13 @@ void OpenUSB4::setRx0InterruptMask(bool enable) {
+         return;
+     }
+     uint32_t rxBit = fHopCount;
+-    uint32_t regOff = NHI_REG_RING_INTERRUPT_BASE + (rxBit / 32U) * 4U;
++    uint32_t regIdx = rxBit / 32U;
+     uint32_t bitMask = (1U << (rxBit % 32U));
+ 
+     if (!enable) {
+         // Mask RX0 in hardware FIRST so synchronous cfgRead/cfgWrite never triggers spurious MSIs
+-        uint32_t mask = readMMIO32(regOff);
+-        mask &= ~bitMask;
+-        writeMMIO32(regOff, mask);
+-        (void)readMMIO32(regOff); // flush posted MMIO write
++        nhiMaskIntBits(regIdx, bitMask);
++        (void)readMMIO32(NHI_REG_RING_INTERRUPT_BASE + regIdx * 4U); // flush posted MMIO write
+         if (fInterruptSource) {
+             fInterruptSource->disable();
+         }
+@@ -5527,13 +5596,8 @@ void OpenUSB4::setRx0InterruptMask(bool enable) {
+ 
+     // Drain any async event that arrived while masked, clear sync notify bits, then re-enable RX0 IRQ
+     (void)drainRxRing();
+-    uint32_t notifyRegs = (31U + 3U * fHopCount) / 32U;
+-    for (uint32_t r = 0; r < notifyRegs; r++) {
+-        (void)readMMIO32(NHI_REG_RING_NOTIFY_BASE + r * 4);
+-    }
+-    uint32_t mask = readMMIO32(regOff);
+-    mask |= bitMask;
+-    writeMMIO32(regOff, mask);
++    nhiClearNotifyAll();
++    nhiUnmaskIntBits(regIdx, bitMask);
+     if (fInterruptSource) {
+         fInterruptSource->enable();
+     }
+@@ -5573,10 +5637,7 @@ void OpenUSB4::scheduleWatchdog() {
+ 
+ void OpenUSB4::teardownInterrupts() {
+     if (fBar0Base && fHopCount > 0 && fHopCount <= 64) {
+-        uint32_t intRegs = (31U + 2U * fHopCount) / 32U;
+-        for (uint32_t r = 0; r < intRegs; r++) {
+-            writeMMIO32(NHI_REG_RING_INTERRUPT_BASE + r * 4, 0);
+-        }
++        nhiDisableInterruptsHardware();
+     }
+     if (fXdTimer) {
+         fXdTimer->cancelTimeout();
+@@ -5661,6 +5722,9 @@ void OpenUSB4::interruptOccurred(OSObject *owner, IOInterruptEventSource * /*src
+     if (notifyRegs > 4) notifyRegs = 4;
+     for (uint32_t r = 0; r < notifyRegs; r++) {
+         notify[r] = self->readMMIO32(NHI_REG_RING_NOTIFY_BASE + r * 4U);
++        if (self->fIsAmd && notify[r] != 0) {
++            self->writeMMIO32(NHI_REG_RING_INT_CLEAR + r * 4U, notify[r]);
++        }
+     }
+     self->fTbipLastNotify0 = notify[0];
+     self->fTbipLastNotify1 = notify[1];
+@@ -5707,10 +5771,7 @@ void OpenUSB4::interruptOccurred(OSObject *owner, IOInterruptEventSource * /*src
+             // Linux __ring_interrupt() with start_poll: mask RX ring interrupt
+             // and schedule the NAPI poll (our workloop timer, 0 ms).
+             if (rxBitTbip < 64) {
+-                uint32_t regOff = NHI_REG_RING_INTERRUPT_BASE + (rxBitTbip / 32U) * 4U;
+-                uint32_t bm = 1U << (rxBitTbip % 32U);
+-                uint32_t old = self->readMMIO32(regOff);
+-                self->writeMMIO32(regOff, old & ~bm);
++                self->nhiMaskIntBits(rxBitTbip / 32U, 1U << (rxBitTbip % 32U));
+             }
+             if (self->fNetPollTimer && !self->fSleeping) {
+                 self->fNetPollTimer->setTimeoutMS(0);
+@@ -6051,10 +6112,12 @@ bool OpenUSB4::start(IOService *provider) {
+             fPCIDevice->configRead16(kIOPCIConfigVendorID),
+             fPCIDevice->configRead16(kIOPCIConfigDeviceID))) {
+         fIsDiscrete = (plat->flags & kUSB4PlatDiscrete) != 0;
++        fIsAmd = (plat->flags & kUSB4PlatAmd) != 0;
+         fIcmOps = plat->icmOps;
+         setProperty("Stage1_Platform", plat->modelName);
+     }
+     setProperty("Stage1_Discrete", fIsDiscrete ? "yes" : "no");
++    setProperty("Stage1_AMD", fIsAmd ? "yes" : "no");
+     if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+         uint32_t cleared = clearArPciEjectableChain(fPCIDevice)
+                          + clearArPciEjectableTree(fPCIDevice);
+@@ -6083,6 +6146,13 @@ bool OpenUSB4::start(IOService *provider) {
+             // Stage2_ForcePower tag (power-on comes from OEM \_SB.TBFP in ACPI).
+             (void)assertForcePower(true);
+         }
++    } else if (fIsAmd) {
++        // AMD Phoenix/Rembrandt integrated USB4 NHI: pure SW CM, no Intel VS_CAP_*.
++        // Evaluate ACPI _PS0 on NHI0 (if present) and negotiate USB4 _OSC unconditionally.
++        evalTDM0PS0();
++        negotiateUSB4OSC();
++        IOSleep(100);
++        assertForcePower(true);
+     } else {
+         // Linux only reads the confirmed Native USB4 Support bit (tb_acpi_is_native)
+         // and never actively evaluates the USB4 _OSC UUID on firmware-ICM platforms.
+@@ -6145,12 +6215,12 @@ bool OpenUSB4::start(IOService *provider) {
+                     LOG("start: discrete ICM init failed (not falling back to SW CM)");
+                 }
+             }
+-        } else if (fNativeUsb4Granted) {
+-            // Pure SW CM path (Lunar Lake / Arrow Lake / Alder Lake with native USB4 _OSC grant).
++        } else if (fNativeUsb4Granted || fIsAmd) {
++            // Pure SW CM path (AMD USB4, or Intel Lunar Lake / Arrow Lake / Alder Lake with native USB4 _OSC grant).
+             // Never probe ICM first here: Lunar Lake sets REG_FW_STS bit 0 (0x800001a1) even in SW CM!
+             fIcmMode = false;
+             fIsIcmPlatform = false;
+-            setProperty("Stage2_ICM_Mode", "sw_cm");
++            setProperty("Stage2_ICM_Mode", fIsAmd ? "amd_sw_cm" : "sw_cm");
+             fUseZeroSof = true;
+             hrOk = enumerateHostRouter();
+             if (!hrOk) {
+@@ -6158,7 +6228,7 @@ bool OpenUSB4::start(IOService *provider) {
+                 fUseZeroSof = false;
+                 hrOk = enumerateHostRouter();
+             }
+-            if (!hrOk && icmDriverReady()) {
++            if (!hrOk && !fIsAmd && icmDriverReady()) {
+                 LOG("start: fallback ICM handshake ok, enumerating host router (ICM read-only)");
+                 fIcmMode = true;
+                 fIsIcmPlatform = true;
+@@ -6339,10 +6409,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
+             }
+             if (fBar0Base && fRingsStarted) {
+                 if (fHopCount > 0 && fHopCount <= 64) {
+-                    uint32_t intRegs = (31U + 2U * fHopCount) / 32U;
+-                    for (uint32_t r = 0; r < intRegs; r++) {
+-                        writeMMIO32(NHI_REG_RING_INTERRUPT_BASE + r * 4, 0);
+-                    }
++                    nhiDisableInterruptsHardware();
+                 }
+                 writeMMIO32(NHI_REG_TX_OPTIONS_BASE, 0);
+                 writeMMIO32(NHI_REG_RX_OPTIONS_BASE, 0);
+@@ -6359,6 +6426,12 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
+                 // Discrete Maple Ridge: do NOT touch VS_CAP_*, TDM0._PS3, or force
+                 // manual D3hot (let IOPCIFamily manage PCI power state cleanly).
+                 LOG("setPowerState: discrete sleep ready");
++            } else if (fIsAmd) {
++                // AMD USB4 SW CM: no Intel VS_CAP_*, enter standard PCI D3hot + optional _PS3.
++                uint16_t sleepPmcsr = setPCIPowerStateD3(true);
++                publishHexProp("Stage5_Sleep_PMCSR", sleepPmcsr, 16);
++                evalTDM0PS3();
++                LOG("setPowerState: AMD sleep ready (PMCSR=0x%04x)", sleepPmcsr);
+             } else {
+                 if (isIcm) {
+                     bool deepIdle = isDeepIdleSupported();
+@@ -6478,7 +6551,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
+             }
+             publishHexProp("Stage5_Wake_PMCSR", wakePmcsr, 16);
+ 
+-            if (!isIcm && (fPlatOscSupport & (1U << 18))) {
++            if (fIsAmd || (!isIcm && (fPlatOscSupport & (1U << 18)))) {
+                 negotiateUSB4OSC();
+             }
+             IOSleep(100);
+diff --git a/OpenUSB4.hpp b/OpenUSB4.hpp
+index fb7933d..8521129 100644
+--- a/OpenUSB4.hpp
++++ b/OpenUSB4.hpp
+@@ -150,6 +150,7 @@ private:
+     bool     fRingsStarted;
+     bool     fUseZeroSof;
+     bool     fIsDiscrete;
++    bool     fIsAmd;
+     bool     fIcmMode;
+     bool     fIsIcmPlatform;
+     uint8_t  fIcmOps;         // USB4IcmOps (ICL vs Alpine Ridge)
+@@ -367,6 +368,9 @@ private:
+     bool initControlRings();
+     void reprogramControlRings();
+     void nhiDisableInterruptsHardware();
++    void nhiMaskIntBits(uint32_t regIdx, uint32_t bits);
++    void nhiUnmaskIntBits(uint32_t regIdx, uint32_t bits);
++    void nhiClearNotifyAll();
+     bool programRing0InterruptVector();
+     void programRingInterruptVector(uint32_t interruptIndex);
+     void stopControlRings();
+diff --git a/TBReportNodes.cpp b/TBReportNodes.cpp
+index 0738b7b..d5f1df5 100644
+--- a/TBReportNodes.cpp
++++ b/TBReportNodes.cpp
+@@ -140,6 +140,7 @@ const char *tbLookupVendorName(uint16_t vid) {
+         case 0x2109: return "VIA Labs";
+         case 0x0bda: return "Realtek";
+         case 0x0451: return "Texas Instruments";
++        case 0x0438:
+         case 0x1022: return "AMD";
+         default:     return "USB4";
+     }
+diff --git a/USB4Regs.hpp b/USB4Regs.hpp
+index 0ef756d..f69ed4f 100644
+--- a/USB4Regs.hpp
++++ b/USB4Regs.hpp
+@@ -10,7 +10,10 @@
+ // Note: 10th Gen Ice Lake (8a17/8a0d) is intentionally excluded because Apple's native
+ // IOThunderboltFamily.kext already supports those controllers.
+ #define USB4_PCI_VENDOR_INTEL       0x8086
++#define USB4_PCI_VENDOR_AMD         0x1022
++#define USB4_ROUTER_VENDOR_AMD      0x0438
+ #define kUSB4PlatDiscrete           (1U << 0) // Discrete controller (no ICL VS_CAP_* / TDM0)
++#define kUSB4PlatAmd                (1U << 1) // AMD USB4 SW CM (no ICL VS_CAP_*, W1C INT_CLEAR / MASK_CLEAR)
+ 
+ // ICM firmware message/power-management generation (Linux icm_probe()/pci.c):
+ // - Alpine Ridge uses FR/AR-style ICM packets (no route in DEVICE_CONNECTED,
+@@ -72,6 +75,14 @@ static constexpr USB4PlatformEntry kUSB4PlatformTable[] = {
+     // Discrete Intel Maple Ridge Thunderbolt 4 / USB4 controllers (JHL8340 2C / JHL8540 4C)
+     { USB4_PCI_VENDOR_INTEL, 0x1134, 0x0000, 0x0000, 0x0000, kUSB4PlatDiscrete, kUSB4IcmOpsIcl, "Intel Maple Ridge 2C USB4 Host Router" },
+     { USB4_PCI_VENDOR_INTEL, 0x1137, 0x0000, 0x0000, 0x0000, kUSB4PlatDiscrete, kUSB4IcmOpsIcl, "Intel Maple Ridge 4C USB4 Host Router" },
++
++    // AMD Rembrandt / Yellow Carp (Ryzen 6000) integrated USB4 Host Routers
++    { USB4_PCI_VENDOR_AMD, 0x162e, 0x14cd, 0x14cd, 0x0208, kUSB4PlatAmd, kUSB4IcmOpsIcl, "AMD Rembrandt USB4 Host Router" },
++    { USB4_PCI_VENDOR_AMD, 0x162f, 0x14cd, 0x14cd, 0x0209, kUSB4PlatAmd, kUSB4IcmOpsIcl, "AMD Rembrandt USB4 Host Router" },
++
++    // AMD Phoenix / Hawk Point / Pink Sardine (Ryzen 7040/8040) integrated USB4 Host Routers
++    { USB4_PCI_VENDOR_AMD, 0x1668, 0x14ef, 0x14ef, 0x020a, kUSB4PlatAmd, kUSB4IcmOpsIcl, "AMD Phoenix USB4 Host Router" },
++    { USB4_PCI_VENDOR_AMD, 0x1669, 0x14ef, 0x14ef, 0x020b, kUSB4PlatAmd, kUSB4IcmOpsIcl, "AMD Phoenix USB4 Host Router" },
+ };
+ 
+ static inline const USB4PlatformEntry *usb4FindPlatformByNhi(uint16_t vendorId, uint16_t nhiDid) {
+@@ -84,7 +95,8 @@ static inline const USB4PlatformEntry *usb4FindPlatformByNhi(uint16_t vendorId,
+ }
+ 
+ static inline const char *usb4LookupHostRouterName(uint16_t vendorId, uint16_t switchDid) {
+-    if (vendorId != USB4_PCI_VENDOR_INTEL && vendorId != 0x8087U) {
++    if (vendorId != USB4_PCI_VENDOR_INTEL && vendorId != 0x8087U &&
++        vendorId != USB4_PCI_VENDOR_AMD && vendorId != USB4_ROUTER_VENDOR_AMD) {
+         return nullptr;
+     }
+     for (size_t i = 0; i < sizeof(kUSB4PlatformTable) / sizeof(kUSB4PlatformTable[0]); i++) {
+@@ -131,6 +143,7 @@ static inline const char *usb4LookupHostRouterName(uint16_t vendorId, uint16_t s
+ #define NHI_REG_RING_NOTIFY_BASE    0x37800 // Clear-on-read notify status (TX, RX, RX-ovf)
+ #define NHI_REG_RING_INT_CLEAR      0x37808 // Write ~0 to clear notify (non-auto-clear HW)
+ #define NHI_REG_RING_INTERRUPT_BASE 0x38200 // Interrupt mask (TX[0..h-1], RX[h..2h-1])
++#define NHI_REG_RING_INTERRUPT_MASK_CLEAR_BASE 0x38208 // W1C interrupt mask clear (USB4 non-auto-clear HW)
+ #define NHI_REG_INT_THROTTLING_RATE 0x38c00 // 256ns increments, indexed by vector
+ #define NHI_REG_INT_VEC_ALLOC_BASE  0x38c40 // MSI-X vector allocation (4 bits per ring)
+ #define NHI_REG_INT_VEC_ALLOC_BITS  4U
+@@ -159,6 +172,7 @@ static inline const char *usb4LookupHostRouterName(uint16_t vendorId, uint16_t s
+ #define NHI_REG_INMAIL_ERROR        (1U << 30)
+ #define NHI_REG_INMAIL_CMD_MASK     0x000000ffU
+ #define NHI_REG_DMA_MISC_INT_AUTO_CLEAR (1U << 2)
++#define NHI_REG_DMA_MISC_DISABLE_AUTO_CLEAR (1U << 17)
+ 
+ // Alpine Ridge (NUC8) OEM DSDT \_GPE.OSUP mailbox in NHI BAR0 MMIO.
+ // Matches \_GPE.OSUP(Arg0 = MMTB(), Arg1 = 0) which writes DP2T=0x0D and
+diff --git a/XDomain.cpp b/XDomain.cpp
+index 7bbcbd6..36349bb 100644
+--- a/XDomain.cpp
++++ b/XDomain.cpp
+@@ -1530,17 +1530,11 @@ bool OpenUSB4::tbipStartRings() {
+     // RX interrupt_index = hop + hop_count (fHopCount + NET_RX_RING_HOP).
+     if (txBit < 64) {
+         programRingInterruptVector(txBit);
+-        uint32_t off = NHI_REG_RING_INTERRUPT_BASE + (txBit / 32U) * 4U;
+-        uint32_t m = readMMIO32(off);
+-        m |= (1U << (txBit % 32U));
+-        writeMMIO32(off, m);
++        nhiUnmaskIntBits(txBit / 32U, 1U << (txBit % 32U));
+     }
+     if (rxBit < 64) {
+         programRingInterruptVector(rxBit);
+-        uint32_t off = NHI_REG_RING_INTERRUPT_BASE + (rxBit / 32U) * 4U;
+-        uint32_t m = readMMIO32(off);
+-        m |= (1U << (rxBit % 32U));
+-        writeMMIO32(off, m);
++        nhiUnmaskIntBits(rxBit / 32U, 1U << (rxBit % 32U));
+     }
+     publishHexProp("Stage7_TBIP_IRQ_Mask", readMMIO32(NHI_REG_RING_INTERRUPT_BASE), 32);
+     publishHexProp("Stage7_TBIP_IRQ_Mask1", readMMIO32(NHI_REG_RING_INTERRUPT_BASE + 4), 32);
+@@ -1551,13 +1545,7 @@ bool OpenUSB4::tbipStartRings() {
+     // to cover the lost-wakeup window (paths are not enabled yet, so no real
+     // traffic can be present; this only picks up already-completed descriptors).
+     {
+-        uint32_t notifyRegs = NHI_RING_NOTIFY_REG_COUNT(fHopCount);
+-        if (notifyRegs > 4U) {
+-            notifyRegs = 4U;
+-        }
+-        for (uint32_t r = 0; r < notifyRegs; r++) {
+-            (void)readMMIO32(NHI_REG_RING_NOTIFY_BASE + r * 4U);
+-        }
++        nhiClearNotifyAll();
+         (void)tbipPoll(64);
+     }
+ 
+@@ -1611,10 +1599,7 @@ void OpenUSB4::tbipStopRings() {
+         (void)readMMIO32(rxRingOff + 0);
+         auto clrIrqBit = [this](uint32_t bit) {
+             if (bit >= 64) return;
+-            uint32_t off = NHI_REG_RING_INTERRUPT_BASE + (bit / 32U) * 4U;
+-            uint32_t m = readMMIO32(off);
+-            m &= ~(1U << (bit % 32U));
+-            writeMMIO32(off, m);
++            nhiMaskIntBits(bit / 32U, 1U << (bit % 32U));
+         };
+         clrIrqBit(NET_TX_RING_HOP);
+         clrIrqBit(fHopCount + NET_RX_RING_HOP);
+@@ -2319,9 +2304,7 @@ void OpenUSB4::netPollThunk(OSObject *owner, IOTimerEventSource *sender) {
+     if (self->fBar0Base) {
+         uint32_t rxBit = self->fHopCount + NET_RX_RING_HOP;
+         if (rxBit < 64) {
+-            uint32_t off = NHI_REG_RING_INTERRUPT_BASE + (rxBit / 32U) * 4U;
+-            uint32_t m = self->readMMIO32(off);
+-            self->writeMMIO32(off, m | (1U << (rxBit % 32U)));
++            self->nhiUnmaskIntBits(rxBit / 32U, 1U << (rxBit % 32U));
+         }
+         int frames2 = self->tbipPoll(64);
+         if (frames2 >= 64) {

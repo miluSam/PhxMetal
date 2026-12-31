@@ -1,0 +1,81 @@
+From: PhxMetal Contributors
+Subject: [PATCH] aco/optimizer: guard null parent_instr dereferences
+
+When compiling NIR shaders generated from Apple AIR bitcode (e.g. macOS
+CoreImage / SkyLight / Weather / AppKit shaders), SSA temporaries created
+from phi nodes or external inputs may have a null `parent_instr` in
+`opt_ctx::info`. Guard dereferences of `parent_instr->opcode` and
+`parent_instr` in `aco_optimizer.cpp` to prevent NULL pointer crashes.
+
+License: MIT (same as upstream Mesa ACO)
+---
+ src/amd/compiler/aco_optimizer.cpp | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+index 0000000..1111111 100644
+--- a/src/amd/compiler/aco_optimizer.cpp
++++ b/src/amd/compiler/aco_optimizer.cpp
+@@ -2166,7 +2166,7 @@
+    op_info = {};
+    type = {};
+ 
+-   if (info.parent_instr->opcode == aco_opcode::v_pk_mul_f16 &&
++   if (info.parent_instr && info.parent_instr->opcode == aco_opcode::v_pk_mul_f16 &&
+        (info.parent_instr->operands[0].constantEquals(0x3c00) ||
+         info.parent_instr->operands[1].constantEquals(0x3c00) ||
+         info.parent_instr->operands[0].constantEquals(0xbc00) ||
+@@ -2241,7 +2241,7 @@
+       return true;
+    }
+ 
+-   if (info.parent_instr->opcode == aco_opcode::v_cvt_f32_f16 ||
++   if (info.parent_instr && (info.parent_instr->opcode == aco_opcode::v_cvt_f32_f16 ||
+        info.parent_instr->opcode == aco_opcode::s_cvt_f32_f16 ||
+        info.parent_instr->opcode == aco_opcode::s_cvt_hi_f32_f16)) {
+       Instruction* instr = info.parent_instr;
+@@ -2612,7 +2612,7 @@
+          uint32_t const_max = ctx.program->dev.buf_offset_max;
+ 
+          if (mubuf.offen && mubuf.idxen && i == 1 &&
+-             info.parent_instr->opcode == aco_opcode::p_create_vector &&
++             info.parent_instr && info.parent_instr->opcode == aco_opcode::p_create_vector &&
+              info.parent_instr->operands.size() == 2 && info.parent_instr->operands[0].isTemp() &&
+              info.parent_instr->operands[0].regClass() == v1 &&
+              info.parent_instr->operands[1].isConstant() &&
+@@ -2656,7 +2656,7 @@
+             info = ctx.info[info.temp.id()];
+ 
+          if (mtbuf.offen && mtbuf.idxen && i == 1 &&
+-             info.parent_instr->opcode == aco_opcode::p_create_vector &&
++             info.parent_instr && info.parent_instr->opcode == aco_opcode::p_create_vector &&
+              info.parent_instr->operands.size() == 2 && info.parent_instr->operands[0].isTemp() &&
+              info.parent_instr->operands[0].regClass() == v1 &&
+              info.parent_instr->operands[1].isConstant() &&
+@@ -2751,7 +2751,7 @@
+          bool aligned = offset % 4 == 0 || op.bytes() < 4;
+          offset += op.bytes();
+          if (aligned && op.isTemp() &&
+-             ctx.info[op.tempId()].parent_instr->opcode == aco_opcode::p_create_vector) {
++             ctx.info[op.tempId()].parent_instr && ctx.info[op.tempId()].parent_instr->opcode == aco_opcode::p_create_vector) {
+             Instruction* vec = ctx.info[op.tempId()].parent_instr;
+             for (const Operand& vec_op : vec->operands)
+                ops.emplace_back(vec_op);
+@@ -2880,7 +2880,7 @@
+          ssa_info& info = ctx.info[instr->operands[0].tempId()];
+          const unsigned dst_offset = index * instr->definitions[0].bytes();
+ 
+-         if (info.parent_instr->opcode == aco_opcode::p_create_vector) {
++         if (info.parent_instr && info.parent_instr->opcode == aco_opcode::p_create_vector) {
+             /* check if we index directly into a vector element */
+             Instruction* vec = info.parent_instr;
+             unsigned offset = 0;
+@@ -2930,7 +2930,7 @@
+    }
+    case aco_opcode::p_parallelcopy: /* propagate */
+       if (instr->operands[0].isTemp() &&
+-          ctx.info[instr->operands[0].tempId()].parent_instr->opcode ==
++          ctx.info[instr->operands[0].tempId()].parent_instr && ctx.info[instr->operands[0].tempId()].parent_instr->opcode ==
+              aco_opcode::p_create_vector &&
+           instr->operands[0].regClass() != instr->definitions[0].regClass()) {
+          /* We might not be able to copy-propagate if it's a SGPR->VGPR copy, so

@@ -1,0 +1,21 @@
+# Build outputs
+*.o
+*.a
+*.dylib
+*.so
+*.dSYM/
+*.kext/
+*.bundle/
+build/
+
+# Standalone executables
+compiler/air2aco/air2aco
+runtime/phxmtl/phxmtl_bench
+video/phx_vcn_test
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
+*~

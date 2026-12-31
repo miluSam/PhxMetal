@@ -164,6 +164,8 @@ public:
     IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount, UInt32 dataWidth, void *data, bool syncToVBL) override;
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID displayMode,
                                          IOTimingInformation *info) override;
+    IOReturn validateDetailedTiming(void *description, IOByteCount descripSize) override;
+    IOReturn setDetailedTimings(OSArray *array) override;
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     IODeviceMemory *getVRAMRange() override;
     bool isConsoleDevice() override;
@@ -190,12 +192,17 @@ private:
     static constexpr uint64_t kScanoutSlotSize = 0x01400000ull; // 20 MiB per slot
     static constexpr size_t   kConvStripRows   = 16u;
 
+    static constexpr uint32_t kMaxModes        = 64u;
     struct ActiveModeDesc {
         IODisplayModeID id;
         uint32_t        width;
         uint32_t        height;
         uint32_t        refreshHz;
         uint32_t        flags;
+        bool            isScaled;
+        uint32_t        scalerFlags;
+        uint32_t        hInset;
+        uint32_t        vInset;
     };
 
     static constexpr size_t   kMaxVblListeners = 8u;
@@ -226,7 +233,8 @@ private:
     int64_t             vblLeadNs_{300000};
     VblListener         vblListeners_[kMaxVblListeners]{};
     PhxDispHwInfo       dispInfo_{};
-    ActiveModeDesc      modes_[2]{};
+    ActiveModeDesc      modes_[kMaxModes]{};
+    uint32_t            baseModeCount_{1};
     uint32_t            modeCount_{1};
     IODisplayModeID     currentMode_{1};
     IOIndex             currentDepth_{0};

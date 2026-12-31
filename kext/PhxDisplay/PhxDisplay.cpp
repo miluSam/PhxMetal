@@ -221,14 +221,67 @@ void PhxAMDFramebuffer::refreshDisplayInfo() {
     if (!dispInfo_.physMmH)    dispInfo_.physMmH = 188u;
 
     modes_[0] = { 1, dispInfo_.width, dispInfo_.height, dispInfo_.maxHz,
-                  kPhxBaseModeFlags | kDisplayModeDefaultFlag };
+                  kPhxBaseModeFlags | kDisplayModeDefaultFlag, false, 0u, 0u, 0u };
+    uint32_t cnt = 1u;
     if (dispInfo_.maxHz >= 90u) {
-        modes_[1] = { 2, dispInfo_.width, dispInfo_.height, 60u, kPhxBaseModeFlags };
-        modeCount_ = 2u;
-    } else {
-        modeCount_ = 1u;
+        modes_[cnt++] = { 2, dispInfo_.width, dispInfo_.height, 60u, kPhxBaseModeFlags, false, 0u, 0u, 0u };
     }
-    currentMode_ = 1;
+
+    // Populate universal aspect-matched GPU-scaled modes (2x Retina HiDPI backing + standard 1x)
+    // directly into IOFBModes so System Settings -> Displays exposes the full Retina scaling ladder
+    // and "Show all resolutions" list out of the box (even before external DisplayOverrides).
+    const uint32_t physW = dispInfo_.width;
+    const uint32_t physH = dispInfo_.height;
+    const uint32_t scaledFlags = (kPhxBaseModeFlags & ~static_cast<uint32_t>(kDisplayModeNativeFlag));
+    auto addScaledPair = [&](uint32_t sw, uint32_t sh) {
+        if (sw < 640u || sw > 8192u || sh < 480u || sh > 4096u) return;
+        if (sw == physW && sh == physH) return;
+        for (uint32_t k = 0; k < cnt; ++k) {
+            if (modes_[k].width == sw && modes_[k].height == sh) return;
+        }
+        if (cnt < kMaxModes) {
+            modes_[cnt] = { static_cast<IODisplayModeID>(cnt + 1u), sw, sh, dispInfo_.maxHz,
+                            scaledFlags, true, 0u, 0u, 0u };
+            cnt++;
+        }
+        if (dispInfo_.maxHz >= 90u && cnt < kMaxModes) {
+            modes_[cnt] = { static_cast<IODisplayModeID>(cnt + 1u), sw, sh, 60u,
+                            scaledFlags, true, 0u, 0u, 0u };
+            cnt++;
+        }
+    };
+
+    // Check 16:10 (e.g. 2880x1800, 2560x1600, 3072x1920) vs generic aspect panels
+    const bool is16by10 = (physW * 10u >= physH * 15u + physH / 2u) &&
+                          (physW * 10u <= physH * 16u + physH / 2u);
+    if (is16by10 && physW >= 2560u) {
+        // Backing resolutions for 1920x1200, 1680x1050, 1280x800, 1024x640 (2x HiDPI) + 1x modes
+        static const uint32_t k1610[][2] = {
+            { 3840u, 2400u }, // -> 1920x1200 HiDPI ("More Space")
+            { 3360u, 2100u }, // -> 1680x1050 HiDPI
+            { 2560u, 1600u }, // -> 1280x800  HiDPI
+            { 2048u, 1280u }, // -> 1024x640  HiDPI ("Larger Text")
+            { 1920u, 1200u },
+            { 1680u, 1050u },
+            { 1440u,  900u },
+            { 1280u,  800u },
+        };
+        for (size_t i = 0; i < sizeof(k1610) / sizeof(k1610[0]); ++i)
+            addScaledPair(k1610[i][0], k1610[i][1]);
+    } else if (physW >= 1920u) {
+        // Generic high-res 16:9 / 3:2 / ultrawide scaling ladder (4/3x, 7/6x, 8/9x, 3/4x, 2/3x, 1/2x)
+        static const uint32_t kNum[] = { 4u, 7u, 8u, 3u, 2u, 1u };
+        static const uint32_t kDen[] = { 3u, 6u, 9u, 4u, 3u, 2u };
+        for (size_t i = 0; i < sizeof(kNum) / sizeof(kNum[0]); ++i) {
+            const uint32_t sw = ((physW * kNum[i] / kDen[i]) + 8u) & ~15u;
+            const uint32_t sh = ((physH * kNum[i] / kDen[i]) + 1u) & ~1u;
+            addScaledPair(sw, sh);
+        }
+    }
+
+    baseModeCount_ = cnt;
+    modeCount_     = cnt;
+    currentMode_   = 1;
 }
 
 void PhxAMDFramebuffer::stop(IOService *provider) {
@@ -374,10 +427,61 @@ IOReturn PhxAMDFramebuffer::enableController() {
     IODisplayScalerInformation scalerInfo;
     bzero(&scalerInfo, sizeof(scalerInfo));
     scalerInfo.version             = 0;
-    scalerInfo.scalerFeatures      = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels;
+    scalerInfo.scalerFeatures      = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels | kIOScaleCanSupportInset;
     scalerInfo.maxHorizontalPixels = 8192;
     scalerInfo.maxVerticalPixels   = 4096;
     setProperty(kIOFBScalerInfoKey, &scalerInfo, sizeof(scalerInfo));
+
+    // Publish kIOFBTimingRangeKey so IOGraphicsFamily / CoreDisplay accepts OS-programmed detailed
+    // scaled timings from DisplayOverrides & third-party tools via validateDetailedTiming/setDetailedTimings.
+    IODisplayTimingRangeV2 timingRange;
+    bzero(&timingRange, sizeof(timingRange));
+    timingRange.version                        = kIOTimingRangeV2;
+    timingRange.minPixelClock                  = 10000000ull;
+    timingRange.maxPixelClock                  = 2400000000ull;
+    timingRange.maxPixelError                  = 1000000u;
+    timingRange.supportedSyncFlags             = kIORangeSupportsSeparateSyncs;
+    timingRange.supportedSignalLevels          = kIORangeSupportsSignal_0700_0300;
+    timingRange.minFrameRate                   = 24u;
+    timingRange.maxFrameRate                   = 240u;
+    timingRange.minLineRate                    = 15000u;
+    timingRange.maxLineRate                    = 400000u;
+    timingRange.maxHorizontalTotal             = 8192u;
+    timingRange.maxVerticalTotal               = 4096u;
+    timingRange.charSizeHorizontalActive       = 1u;
+    timingRange.charSizeHorizontalBlanking     = 1u;
+    timingRange.charSizeHorizontalSyncOffset   = 1u;
+    timingRange.charSizeHorizontalSyncPulse    = 1u;
+    timingRange.charSizeVerticalActive         = 1u;
+    timingRange.charSizeVerticalBlanking       = 1u;
+    timingRange.charSizeVerticalSyncOffset     = 1u;
+    timingRange.charSizeVerticalSyncPulse      = 1u;
+    timingRange.charSizeHorizontalTotal        = 1u;
+    timingRange.charSizeVerticalTotal          = 1u;
+    timingRange.minHorizontalActiveClocks      = 640u;
+    timingRange.maxHorizontalActiveClocks      = 8192u;
+    timingRange.minHorizontalBlankingClocks    = 16u;
+    timingRange.maxHorizontalBlankingClocks    = 2048u;
+    timingRange.minHorizontalSyncOffsetClocks  = 8u;
+    timingRange.maxHorizontalSyncOffsetClocks  = 1024u;
+    timingRange.minHorizontalPulseWidthClocks  = 8u;
+    timingRange.maxHorizontalPulseWidthClocks  = 1024u;
+    timingRange.minVerticalActiveClocks        = 480u;
+    timingRange.maxVerticalActiveClocks        = 4096u;
+    timingRange.minVerticalBlankingClocks      = 4u;
+    timingRange.maxVerticalBlankingClocks      = 512u;
+    timingRange.minVerticalSyncOffsetClocks    = 1u;
+    timingRange.maxVerticalSyncOffsetClocks    = 256u;
+    timingRange.minVerticalPulseWidthClocks    = 1u;
+    timingRange.maxVerticalPulseWidthClocks    = 256u;
+    timingRange.maxNumLinks                    = 1u;
+    timingRange.minLink0PixelClock             = 10000u;
+    timingRange.maxLink0PixelClock             = 2400000u;
+    timingRange.supportedPixelEncoding         = kIORangePixelEncodingRGB444;
+    timingRange.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | kIORangeBitsPerColorComponent10;
+    timingRange.supportedColorimetryModes      = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB | kIORangeColorimetryDCIP3;
+    timingRange.supportedDynamicRangeModes     = kIORangeDynamicRangeSDR;
+    setProperty(kIOFBTimingRangeKey, &timingRange, sizeof(timingRange));
 
     if (IOWorkLoop *wl = getWorkLoop()) {
         vblTimer_ = IOTimerEventSource::timerEventSource(this, vblTimerFired);
@@ -916,13 +1020,18 @@ IOReturn PhxAMDFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOIndex 
     }
 
     if (gpu_ && fbMcBase_) {
+        // Always program DCN 3.1.4 primary scanout with physical panel dimensions (CoreDisplay GPU DisplayPipe
+        // scales any logical/HiDPI backing resolution onto the physical scanout surface).
+        const uint32_t physW = dispInfo_.width  ? dispInfo_.width  : 2880u;
+        const uint32_t physH = dispInfo_.height ? dispInfo_.height : 1800u;
         uint64_t scanMc = fbMcBase_ + ((frontSlot_ == 1u) ? kScanoutVramOff1 : kScanoutVramOff0);
-        const uintptr_t dims = (static_cast<uintptr_t>(m.height) << 16) | m.width;
+        const uintptr_t dims = (static_cast<uintptr_t>(physH) << 16) | physW;
         (void)gpu_->callPlatformFunction("PhxFlipPrimary", false, &scanMc,
-                                         reinterpret_cast<void *>(static_cast<uintptr_t>(m.width)),
+                                         reinterpret_cast<void *>(static_cast<uintptr_t>(physW)),
                                          reinterpret_cast<void *>(dims), nullptr);
     }
-    IOLog("PhxDisplay: setDisplayMode id=%d (%ux%u @ %u Hz)\n", (int)m.id, m.width, m.height, hz);
+    IOLog("PhxDisplay: setDisplayMode id=%d (%ux%u @ %u Hz, scaled=%d)\n",
+          (int)m.id, m.width, m.height, hz, m.isScaled ? 1 : 0);
     return kIOReturnSuccess;
 }
 
@@ -1058,24 +1167,151 @@ IOReturn PhxAMDFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID displayM
     const uint32_t idx = (displayMode >= 1 && static_cast<uint32_t>(displayMode) <= modeCount_)
                              ? static_cast<uint32_t>(displayMode - 1) : 0u;
     const ActiveModeDesc &m = modes_[idx];
+    const uint32_t physW = dispInfo_.width  ? dispInfo_.width  : 2880u;
+    const uint32_t physH = dispInfo_.height ? dispInfo_.height : 1800u;
     bzero(info, sizeof(*info));
     info->appleTimingID = kIOTimingIDInvalid;
     info->flags = kIODetailedTimingValid;
     IODetailedTimingInformationV2 &t = info->detailedInfo.v2;
-    t.horizontalActive         = m.width;
+    t.horizontalActive         = physW;
     t.horizontalBlanking       = dispInfo_.hBlank;
     t.horizontalSyncOffset     = dispInfo_.hSyncOff;
     t.horizontalSyncPulseWidth = dispInfo_.hSyncWidth;
-    t.verticalActive           = m.height;
+    t.verticalActive           = physH;
     t.verticalBlanking         = dispInfo_.vBlank;
     t.verticalSyncOffset       = dispInfo_.vSyncOff;
     t.verticalSyncPulseWidth   = dispInfo_.vSyncWidth;
-    t.pixelClock               = static_cast<UInt64>(m.width + dispInfo_.hBlank) *
-                                 static_cast<UInt64>(m.height + dispInfo_.vBlank) * m.refreshHz;
+    t.pixelClock               = static_cast<UInt64>(physW + dispInfo_.hBlank) *
+                                 static_cast<UInt64>(physH + dispInfo_.vBlank) * m.refreshHz;
     t.minPixelClock            = t.pixelClock;
     t.maxPixelClock            = t.pixelClock;
     t.signalConfig             = kIODigitalSignal;
     t.signalLevels             = 0;
+    if (m.isScaled) {
+        t.horizontalScaled      = m.width;
+        t.verticalScaled        = m.height;
+        t.horizontalScaledInset = m.hInset;
+        t.verticalScaledInset   = m.vInset;
+        t.scalerFlags           = m.scalerFlags;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxAMDFramebuffer::validateDetailedTiming(void *description, IOByteCount descripSize) {
+    if (!description || descripSize < sizeof(IODetailedTimingInformationV2))
+        return kIOReturnBadArgument;
+    IODetailedTimingInformationV2 *dt = static_cast<IODetailedTimingInformationV2 *>(description);
+    const uint32_t physW = dispInfo_.width  ? dispInfo_.width  : 2880u;
+    const uint32_t physH = dispInfo_.height ? dispInfo_.height : 1800u;
+    const uint32_t sw = dt->horizontalScaled ? dt->horizontalScaled : dt->horizontalActive;
+    const uint32_t sh = dt->verticalScaled   ? dt->verticalScaled   : dt->verticalActive;
+    if (sw < 640u || sw > 8192u || sh < 480u || sh > 4096u)
+        return kIOReturnUnsupportedMode;
+    // Always preserve physical panel active timing while allowing OS GPU-scaled source resolutions.
+    // Compute intended refresh rate from the original timing BEFORE remapping active dims, then
+    // rescale pixelClock to match physical panel totals so setDetailedTimings() reads exact Hz.
+    const uint32_t origHAct = dt->horizontalActive ? dt->horizontalActive : physW;
+    const uint32_t origVAct = dt->verticalActive   ? dt->verticalActive   : physH;
+    const uint32_t origHBlk = dt->horizontalBlanking ? dt->horizontalBlanking : dispInfo_.hBlank;
+    const uint32_t origVBlk = dt->verticalBlanking   ? dt->verticalBlanking   : dispInfo_.vBlank;
+    uint32_t targetHz = dispInfo_.maxHz ? dispInfo_.maxHz : 60u;
+    if (dt->pixelClock > 0 && (origHAct + origHBlk) > 0 && (origVAct + origVBlk) > 0) {
+        const uint64_t origTot = static_cast<uint64_t>(origHAct + origHBlk) *
+                                 static_cast<uint64_t>(origVAct + origVBlk);
+        const uint32_t calcHz = static_cast<uint32_t>((dt->pixelClock + origTot / 2ull) / origTot);
+        if (dispInfo_.maxHz >= 90u)
+            targetHz = (calcHz <= 75u) ? 60u : dispInfo_.maxHz;
+        else if (calcHz >= 30u && calcHz <= 360u)
+            targetHz = calcHz;
+    }
+
+    if (dt->horizontalActive == 0u || dt->verticalActive == 0u) {
+        dt->horizontalActive         = physW;
+        dt->horizontalBlanking       = dispInfo_.hBlank;
+        dt->horizontalSyncOffset     = dispInfo_.hSyncOff;
+        dt->horizontalSyncPulseWidth = dispInfo_.hSyncWidth;
+        dt->verticalActive           = physH;
+        dt->verticalBlanking         = dispInfo_.vBlank;
+        dt->verticalSyncOffset       = dispInfo_.vSyncOff;
+        dt->verticalSyncPulseWidth   = dispInfo_.vSyncWidth;
+        dt->pixelClock               = static_cast<UInt64>(physW + dispInfo_.hBlank) *
+                                       static_cast<UInt64>(physH + dispInfo_.vBlank) * targetHz;
+        dt->minPixelClock            = dt->pixelClock;
+        dt->maxPixelClock            = dt->pixelClock;
+    } else if (dt->horizontalActive != physW || dt->verticalActive != physH) {
+        // Re-map non-native detailed timing into a scaled mode targeting the native panel timing
+        dt->horizontalScaled         = dt->horizontalActive;
+        dt->verticalScaled           = dt->verticalActive;
+        dt->horizontalActive         = physW;
+        dt->horizontalBlanking       = dispInfo_.hBlank;
+        dt->horizontalSyncOffset     = dispInfo_.hSyncOff;
+        dt->horizontalSyncPulseWidth = dispInfo_.hSyncWidth;
+        dt->verticalActive           = physH;
+        dt->verticalBlanking         = dispInfo_.vBlank;
+        dt->verticalSyncOffset       = dispInfo_.vSyncOff;
+        dt->verticalSyncPulseWidth   = dispInfo_.vSyncWidth;
+        dt->pixelClock               = static_cast<UInt64>(physW + dispInfo_.hBlank) *
+                                       static_cast<UInt64>(physH + dispInfo_.vBlank) * targetHz;
+        dt->minPixelClock            = dt->pixelClock;
+        dt->maxPixelClock            = dt->pixelClock;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxAMDFramebuffer::setDetailedTimings(OSArray *array) {
+    modeCount_ = baseModeCount_;
+    if (!array) return kIOReturnSuccess;
+    const uint32_t physW = dispInfo_.width  ? dispInfo_.width  : 2880u;
+    const uint32_t physH = dispInfo_.height ? dispInfo_.height : 1800u;
+    const uint32_t n = array->getCount();
+    uint32_t added = 0u;
+    const uint32_t scaledBaseFlags = (kPhxBaseModeFlags & ~static_cast<uint32_t>(kDisplayModeNativeFlag));
+
+    for (uint32_t i = 0; i < n && modeCount_ < kMaxModes; ++i) {
+        OSData *data = OSDynamicCast(OSData, array->getObject(i));
+        if (!data || data->getLength() < sizeof(IODetailedTimingInformationV2))
+            continue;
+        const IODetailedTimingInformationV2 *dt =
+            static_cast<const IODetailedTimingInformationV2 *>(data->getBytesNoCopy());
+        if (!dt) continue;
+        const uint32_t sw = dt->horizontalScaled ? dt->horizontalScaled : dt->horizontalActive;
+        const uint32_t sh = dt->verticalScaled   ? dt->verticalScaled   : dt->verticalActive;
+        if (sw < 640u || sw > 8192u || sh < 480u || sh > 4096u)
+            continue;
+
+        const uint64_t hTot = static_cast<uint64_t>(dt->horizontalActive ? dt->horizontalActive : physW) +
+                              static_cast<uint64_t>(dt->horizontalBlanking ? dt->horizontalBlanking : dispInfo_.hBlank);
+        const uint64_t vTot = static_cast<uint64_t>(dt->verticalActive ? dt->verticalActive : physH) +
+                              static_cast<uint64_t>(dt->verticalBlanking ? dt->verticalBlanking : dispInfo_.vBlank);
+        uint32_t hz = dispInfo_.maxHz ? dispInfo_.maxHz : 60u;
+        if (dt->pixelClock > 0 && hTot > 0 && vTot > 0) {
+            const uint32_t calcHz = static_cast<uint32_t>((dt->pixelClock + (hTot * vTot) / 2ull) / (hTot * vTot));
+            if (dispInfo_.maxHz >= 90u) {
+                hz = (calcHz <= 75u) ? 60u : dispInfo_.maxHz;
+            } else if (calcHz >= 30u && calcHz <= 360u) {
+                hz = calcHz;
+            }
+        }
+
+        // Deduplicate against already registered modes
+        bool dup = false;
+        for (uint32_t k = 0; k < modeCount_; ++k) {
+            if (modes_[k].width == sw && modes_[k].height == sh && modes_[k].refreshHz == hz) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        const bool isScaled = (sw != physW || sh != physH || dt->horizontalScaled != 0 || dt->verticalScaled != 0);
+        const IODisplayModeID newId = static_cast<IODisplayModeID>(modeCount_ + 1u);
+        modes_[modeCount_++] = {
+            newId, sw, sh, hz, scaledBaseFlags, isScaled,
+            dt->scalerFlags, dt->horizontalScaledInset, dt->verticalScaledInset
+        };
+        added++;
+    }
+    IOLog("PhxDisplay: setDetailedTimings installed %u scaled modes (total=%u)\n", added, modeCount_);
     return kIOReturnSuccess;
 }
 
@@ -1088,7 +1324,14 @@ IODeviceMemory *PhxAMDFramebuffer::getApertureRange(IOPixelAperture aperture) {
 }
 
 IODeviceMemory *PhxAMDFramebuffer::getVRAMRange() {
-    return getApertureRange(kIOFBSystemAperture);
+    if (!gpu_) return nullptr;
+    if (!fbAperMem_)
+        gpu_->callPlatformFunction("PhxGetFbInfo", false, &fbMcBase_, &fbAperMem_, nullptr, nullptr);
+    if (!fbAperMem_) return nullptr;
+    // Expose full 256 MiB BAR0 VRAM range so IOGraphics allows large Retina HiDPI scaled backing
+    // surfaces (e.g. 3840x2400 = 35 MiB, 3360x2100 = 27 MiB); scanout aperture stays 20 MiB at slot 0.
+    fbAperMem_->retain();
+    return fbAperMem_;
 }
 
 bool PhxAMDFramebuffer::isConsoleDevice() {

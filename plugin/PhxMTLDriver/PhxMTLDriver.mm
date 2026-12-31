@@ -1413,6 +1413,11 @@ struct PhxCmdOp {
     PhxMTLPluginSampler *_samp[16];
     uint32_t _tgMemBytesByIndex[32];
     uint32_t _tgMemBytes;
+    PhxMTLPluginComputePipeline *_emittedCsPso;
+    uint32_t _emittedTgMem;
+    uint32_t _emittedTgW;
+    uint32_t _emittedTgH;
+    uint32_t _emittedTgD;
 }
 @end
 
@@ -1491,6 +1496,11 @@ struct PhxCmdOp {
     uint32_t _lastBaseInstance;
     BOOL _lastVsUserDataValid;
     BOOL _lastFsUserDataValid;
+    // Cross-PSO context-register value cache (eliminates GFX11 context rolls across shader switches)
+    BOOL _psoCtxValid;
+    uint32_t _psoCtxVal[24];
+    uint32_t _psoPsInputCntlMask;
+    uint32_t _psoPsInputCntl[32];
 }
 - (void)invalidateEmittedState;
 @end
@@ -1580,8 +1590,9 @@ struct PhxCmdOp {
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     (void)scope;
-    // Exact GFX11 MEC barrier verified on Radeon 780M (PhxMTLRuntime.mm):
-    // Flush CS waves + L2/L1/V/K caches (skip GLI_INV bit 9 so shader I-cache stays hot across dispatches).
+    // L2-preserving GFX11 MEC compute-to-compute barrier:
+    // Drain in-flight CS waves and invalidate L1/L0 vector+scalar caches while keeping the unified
+    // 2 MiB GL2 cache AND shader I-cache hot (compute stores write through L0/L1 into GL2).
     [_cb emitDw:pkt3Raw(kPkt3EventWrite, 0)];
     [_cb emitDw:7u | (4u << 8)]; // EVENT_TYPE=CS_PARTIAL_FLUSH(7), EVENT_INDEX=4
     [_cb emitDw:pkt3Raw(kPkt3AcquireMem, 6)];
@@ -1590,7 +1601,7 @@ struct PhxCmdOp {
     [_cb emitDw:0x000000FFu];    // CP_COHER_SIZE_HI
     [_cb emitDw:0u]; [_cb emitDw:0u];
     [_cb emitDw:0x0Au];          // POLL_INTERVAL
-    [_cb emitDw:0x0000C181u];    // GL2_WB | GL2_INV | GL1_INV | GLV_INV | GLK_INV
+    [_cb emitDw:S_587_GL1_INV(1) | S_587_GLV_INV(1) | S_587_GLK_INV(1)];
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count {
     (void)resources; (void)count;
@@ -1710,69 +1721,79 @@ struct PhxCmdOp {
 
     if (_cb->_passDrawCount == 0) {
         // Exact Mesa GFX11 Phoenix compute preamble (gfx10_init_compute_preamble_state)
-        // + full I-cache/K-cache/L1/L2 invalidation so freshly compiled ISA & uploads are coherent.
+        // + I-cache/K-cache/L1/L2 invalidation so freshly compiled ISA & CPU uploads are coherent.
         const uint32_t se01[2] = { 0x003F003Fu, 0u }; // Phoenix: 1 SE, 2 SA, 6 CU/SA
         const uint32_t z4[4]   = { 0u, 0u, 0u, 0u };
+        const uint32_t startXyz[3] = { 0u, 0u, 0u };
         emitSh(R_00B858_COMPUTE_STATIC_THREAD_MGMT_SE0, se01, 2);
         emitSh(R_00B864_COMPUTE_STATIC_THREAD_MGMT_SE2, z4, 2);
         emitSh(R_00B890_COMPUTE_USER_ACCUM_0, z4, 4);
         emitSh(R_00B8AC_COMPUTE_STATIC_THREAD_MGMT_SE4, z4, 4);
         emitSh(R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE, z4, 1);
         emitSh(R_00B9F4_COMPUTE_DISPATCH_TUNNEL, z4, 1);
+        emitSh(kRegComputeStartX, startXyz, 3);
         [_cb emitDw:pkt3Raw(kPkt3AcquireMem, 6)];
         [_cb emitDw:0u];
         [_cb emitDw:0xFFFFFFFFu];
         [_cb emitDw:0x000000FFu];
         [_cb emitDw:0u]; [_cb emitDw:0u];
         [_cb emitDw:0x0Au];
-        [_cb emitDw:0x0000C381u]; // GL2_WB|GL2_INV|GL1_INV|GLV_INV|GLK_INV|GLI_INV
+        [_cb emitDw:S_587_GL2_INV(1) | S_587_GL1_INV(1) | S_587_GLV_INV(1) |
+                    S_587_GLK_INV(1) | S_587_GLI_INV(V_587_GLI_ALL)];
+        _emittedCsPso = nil;
+        _emittedTgMem = 0xFFFFFFFFu;
+        _emittedTgW = 0u; _emittedTgH = 0u; _emittedTgD = 0u;
     } else {
         // Serialize consecutive dispatches inside a compute encoder (e.g. CoreImage multi-pass blur)
         [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
-    const uint32_t zero = 0;
-    const uint32_t startXyz[3] = { 0, 0, 0 };
-    emitSh(kRegComputeStartX, startXyz, 3);
-    if (cs.scratchBytesPerWave > 0) {
-        uint32_t waveBytes = 0;
-        const uint64_t scrVa = [dev ensureHwScratchBytesPerWave:cs.scratchBytesPerWave waveBytesOut:&waveBytes];
-        if (scrVa && waveBytes) {
-            const uint32_t scrBase[2] = { static_cast<uint32_t>(scrVa >> 8), static_cast<uint32_t>(scrVa >> 40) };
-            emitSh(R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO, scrBase, 2);
-            const uint32_t tmpring = S_00B860_WAVES(384u) | S_00B860_WAVESIZE(waveBytes >> 8);
-            emitSh(kRegComputeTmpringSz, &tmpring, 1);
+    const uint32_t tgW = static_cast<uint32_t>(tg.width);
+    const uint32_t tgH = static_cast<uint32_t>(tg.height);
+    const uint32_t tgD = static_cast<uint32_t>(tg.depth);
+    if (_pso != _emittedCsPso || _tgMemBytes != _emittedTgMem) {
+        const uint32_t zero = 0;
+        if (cs.scratchBytesPerWave > 0) {
+            uint32_t waveBytes = 0;
+            const uint64_t scrVa = [dev ensureHwScratchBytesPerWave:cs.scratchBytesPerWave waveBytesOut:&waveBytes];
+            if (scrVa && waveBytes) {
+                const uint32_t scrBase[2] = { static_cast<uint32_t>(scrVa >> 8), static_cast<uint32_t>(scrVa >> 40) };
+                emitSh(R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO, scrBase, 2);
+                const uint32_t tmpring = S_00B860_WAVES(384u) | S_00B860_WAVESIZE(waveBytes >> 8);
+                emitSh(kRegComputeTmpringSz, &tmpring, 1);
+            } else {
+                emitSh(kRegComputeTmpringSz, &zero, 1);
+            }
         } else {
             emitSh(kRegComputeTmpringSz, &zero, 1);
         }
-    } else {
-        emitSh(kRegComputeTmpringSz, &zero, 1);
+
+        const uint64_t codeAddr = _pso->_codeBo.gpuAddress >> 8;
+        const uint32_t pgm[2] = { static_cast<uint32_t>(codeAddr), static_cast<uint32_t>(codeAddr >> 32) };
+        emitSh(kRegComputePgmLo, pgm, 2);
+
+        uint32_t rsrc2 = cs.rsrc2;
+        const uint32_t ldsTotal = std::min<uint32_t>(std::max<uint32_t>(cs.ldsSize, _tgMemBytes), 65536u);
+        if (ldsTotal > 0) {
+            const uint32_t ldsBlocks = (ldsTotal + 511u) / 512u;
+            rsrc2 = (rsrc2 & ~(0x1FFu << 15)) | ((ldsBlocks & 0x1FFu) << 15);
+        }
+        const uint32_t rsrcs[2] = { cs.rsrc1, rsrc2 };
+        emitSh(kRegComputePgmRsrc1, rsrcs, 2);
+        const uint32_t rsrc3 = cs.rsrc3;
+        emitSh(kRegComputePgmRsrc3, &rsrc3, 1);
+        _emittedCsPso = _pso;
+        _emittedTgMem = _tgMemBytes;
     }
 
-    const uint64_t codeAddr = _pso->_codeBo.gpuAddress >> 8;
-    const uint32_t pgm[2] = { static_cast<uint32_t>(codeAddr), static_cast<uint32_t>(codeAddr >> 32) };
-    emitSh(kRegComputePgmLo, pgm, 2);
-
-    uint32_t rsrc2 = cs.rsrc2;
-    const uint32_t ldsTotal = std::min<uint32_t>(std::max<uint32_t>(cs.ldsSize, _tgMemBytes), 65536u);
-    if (ldsTotal > 0) {
-        const uint32_t ldsBlocks = (ldsTotal + 511u) / 512u;
-        rsrc2 = (rsrc2 & ~(0x1FFu << 15)) | ((ldsBlocks & 0x1FFu) << 15);
+    if (tgW != _emittedTgW || tgH != _emittedTgH || tgD != _emittedTgD) {
+        const uint32_t wavesPerTg = static_cast<uint32_t>((tg.width * tg.height * tg.depth + 31u) / 32u);
+        const uint32_t resLim = S_00B854_SIMD_DEST_CNTL((wavesPerTg % 4u) == 0u ? 1u : 0u);
+        emitSh(kRegComputeResourceLim, &resLim, 1);
+        const uint32_t numThreads[3] = { tgW, tgH, tgD };
+        emitSh(kRegComputeNumThreadX, numThreads, 3);
+        _emittedTgW = tgW; _emittedTgH = tgH; _emittedTgD = tgD;
     }
-    const uint32_t rsrcs[2] = { cs.rsrc1, rsrc2 };
-    emitSh(kRegComputePgmRsrc1, rsrcs, 2);
-    const uint32_t rsrc3 = cs.rsrc3;
-    emitSh(kRegComputePgmRsrc3, &rsrc3, 1);
-    const uint32_t wavesPerTg = static_cast<uint32_t>((tg.width * tg.height * tg.depth + 31u) / 32u);
-    const uint32_t resLim = S_00B854_SIMD_DEST_CNTL((wavesPerTg % 4u) == 0u ? 1u : 0u);
-    emitSh(kRegComputeResourceLim, &resLim, 1);
-
-    const uint32_t numThreads[3] = {
-        static_cast<uint32_t>(tg.width),
-        static_cast<uint32_t>(tg.height),
-        static_cast<uint32_t>(tg.depth)
-    };
-    emitSh(kRegComputeNumThreadX, numThreads, 3);
 
     const uint32_t ud[2] = {
         static_cast<uint32_t>(argVa), static_cast<uint32_t>(argVa >> 32)
@@ -1852,6 +1873,8 @@ struct PhxCmdOp {
     _lastBaseInstance = 0u;
     _lastVsUserDataValid = NO;
     _lastFsUserDataValid = NO;
+    _psoCtxValid = NO;
+    _psoPsInputCntlMask = 0u;
 }
 - (id<MTLDevice>)device { return _cb ? _cb->_dev : nil; }
 - (uint64_t)globalTraceObjectID { return reinterpret_cast<uintptr_t>(self); }
@@ -2099,13 +2122,16 @@ struct PhxCmdOp {
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
     (void)scope; (void)after; (void)before;
     if (_preambleEmitted && _cb) {
+        // L2-preserving GFX11 PWS render-target barrier (keeps 2 MiB GL2 cache hot!).
         uint32_t tmpBuf[64];
         struct ac_cmdbuf acCs{};
         acCs.buf = tmpBuf;
         acCs.max_dw = 64;
-        const uint32_t gcr = S_587_GL2_WB(1) | S_587_GL2_INV(1) | S_587_GL1_INV(1) | S_587_GLV_INV(1) | S_587_SEQ(V_587_SEQ_FORWARD);
-        ac_emit_cp_release_mem_pws(&acCs, GFX11, AMD_IP_GFX, V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT, gcr);
-        ac_emit_cp_acquire_mem_pws(&acCs, GFX11, AMD_IP_GFX, V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT, V_581B_CP_ME, 0, gcr);
+        const bool hasDb = (_depthTarget != nil || _stencilTarget != nil);
+        const uint32_t ev = hasDb ? V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT : V_028A90_FLUSH_AND_INV_CB_DATA_TS;
+        const uint32_t relGcr = S_587_GL1_INV(1) | S_587_GLV_INV(1) | S_587_GLK_INV(1) | S_587_SEQ(V_587_SEQ_FORWARD);
+        ac_emit_cp_release_mem_pws(&acCs, GFX11, AMD_IP_GFX, ev, relGcr);
+        ac_emit_cp_acquire_mem_pws(&acCs, GFX11, AMD_IP_GFX, ev, V_581B_CP_ME, 0, 0u);
         for (unsigned i = 0; i < acCs.cdw; i++) [_cb emitDw:tmpBuf[i]];
     }
 }
@@ -2371,6 +2397,8 @@ struct PhxCmdOp {
         _lastInstCount = 0u;
         _lastVsUserDataValid = NO;
         _lastFsUserDataValid = NO;
+        _psoCtxValid = NO;
+        _psoPsInputCntlMask = 0u;
     } else if (_cb->_ibGfxPreambleDone && !_preambleEmitted) {
         _preambleEmitted = YES;
         _lastGsOutPrim = _cb->_ibLastGsOutPrim;
@@ -2411,13 +2439,16 @@ struct PhxCmdOp {
             }
         }
         if (readsColorTarget || ps.colorInputMask != 0u) {
+            // Official Mesa GFX11 L2-preserving CB->TCP PWS barrier (ac_barrier.c):
+            // Flush CB color cache into unified 2 MiB GL2 and invalidate L1/L0 texture caches
+            // WITHOUT evicting GL2 to LPDDR5X (prevents 100+ full L2 flushes/frame in Liquid Glass!).
             uint32_t tmpBuf[64];
             struct ac_cmdbuf acCs{};
             acCs.buf = tmpBuf;
             acCs.max_dw = 64;
-            const uint32_t gcr = S_587_GL2_WB(1) | S_587_GL2_INV(1) | S_587_GL1_INV(1) | S_587_GLV_INV(1) | S_587_SEQ(V_587_SEQ_FORWARD);
-            ac_emit_cp_release_mem_pws(&acCs, GFX11, AMD_IP_GFX, V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT, gcr);
-            ac_emit_cp_acquire_mem_pws(&acCs, GFX11, AMD_IP_GFX, V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT, V_581B_CP_ME, 0, gcr);
+            const uint32_t relGcr = S_587_GL1_INV(1) | S_587_GLV_INV(1) | S_587_SEQ(V_587_SEQ_FORWARD);
+            ac_emit_cp_release_mem_pws(&acCs, GFX11, AMD_IP_GFX, V_028A90_FLUSH_AND_INV_CB_DATA_TS, relGcr);
+            ac_emit_cp_acquire_mem_pws(&acCs, GFX11, AMD_IP_GFX, V_028A90_FLUSH_AND_INV_CB_DATA_TS, V_581B_CP_ME, 0, 0u);
             for (unsigned i = 0; i < acCs.cdw; i++) emitDw(tmpBuf[i]);
         }
     }
@@ -2701,8 +2732,15 @@ struct PhxCmdOp {
         _emittedPso = nil;
     }
 
-    // 4. Per-PSO State: Color Blend/Format + GFX11 NGG VS & PS Shaders (emitted ONLY when PSO changes!)
+    // 4. Per-PSO State: Color Blend/Format + GFX11 NGG VS & PS Shaders (deduplicates unchanged
+    // context regs across PSO switches -> ZERO GFX11 context rolls when switching compatible UI shaders!)
     if (_pso != _emittedPso) {
+        auto emitPsoCtx = [&](uint32_t slot, uint32_t reg, uint32_t val) __attribute__((always_inline)) {
+            if (!_psoCtxValid || _psoCtxVal[slot] != val) {
+                emitCtx(reg, val);
+                _psoCtxVal[slot] = val;
+            }
+        };
         const uint32_t spiColFmt = ps.spiShaderColFormat;
         uint32_t sxDown = 0u, sxEps = 0u, sxCtrl = 0u;
         uint32_t cbTargetMask = 0u;
@@ -2713,7 +2751,7 @@ struct PhxCmdOp {
                 const bool isInt = (fi.cbNumberType == V_028C70_NUMBER_UINT || fi.cbNumberType == V_028C70_NUMBER_SINT);
                 const uint32_t cbInfo = _rtCbInfoBase[m] |
                                         S_028C70_BLEND_BYPASS((isInt || !_pso->_blendEnabled[m]) ? 1u : 0u);
-                emitCtx(R_028C70_CB_COLOR0_INFO + m * 0x3Cu, cbInfo);
+                emitPsoCtx(m, R_028C70_CB_COLOR0_INFO + m * 0x3Cu, cbInfo);
                 const uint32_t rawWm = _pso->_hasColorAtt[m] ? (_pso->_writeMask[m] & 0xFu) : 0xFu;
                 if (ps.colorOutputMask & (1u << m)) {
                     cbShaderMask |= (0xFu << (m * 4u));
@@ -2726,7 +2764,7 @@ struct PhxCmdOp {
                                                         cbTargetMask, m, &sxDown, &sxEps, &sxCtrl, &cbTargetMask);
                 }
             } else {
-                emitCtx(R_028C70_CB_COLOR0_INFO + m * 0x3Cu, 0u);
+                emitPsoCtx(m, R_028C70_CB_COLOR0_INFO + m * 0x3Cu, 0u);
                 if (((spiColFmt >> (m * 4u)) & 0xFu) != 0u) {
                     cbShaderMask |= (0x1u << (m * 4u));
                     ac_set_sx_downconvert_state_for_mrt(GFX11, true, 0u, 0u, spiColFmt,
@@ -2734,9 +2772,9 @@ struct PhxCmdOp {
                 }
             }
         }
-        emitCtx(R_028754_SX_PS_DOWNCONVERT, sxDown);
-        emitCtx(R_028758_SX_BLEND_OPT_EPSILON, sxEps);
-        emitCtx(R_02875C_SX_BLEND_OPT_CONTROL, sxCtrl);
+        emitPsoCtx(4, R_028754_SX_PS_DOWNCONVERT, sxDown);
+        emitPsoCtx(5, R_028758_SX_BLEND_OPT_EPSILON, sxEps);
+        emitPsoCtx(6, R_02875C_SX_BLEND_OPT_CONTROL, sxCtrl);
         bool anyBlendEn = false;
         for (uint32_t i = 0; i < 4; i++) {
             const bool blEn = (_pso->_blendEnabled[i] != NO);
@@ -2744,14 +2782,14 @@ struct PhxCmdOp {
             const uint32_t sxOpt = blEn
                 ? (S_028760_COLOR_COMB_FCN(V_028760_OPT_COMB_NONE) | S_028760_ALPHA_COMB_FCN(V_028760_OPT_COMB_NONE))
                 : (S_028760_COLOR_COMB_FCN(V_028760_OPT_COMB_BLEND_DISABLED) | S_028760_ALPHA_COMB_FCN(V_028760_OPT_COMB_BLEND_DISABLED));
-            emitCtx(R_028760_SX_MRT0_BLEND_OPT + i * 4u, sxOpt);
-            emitCtx(R_028780_CB_BLEND0_CONTROL + i * 4u, _pso->_cbBlendControl[i]);
+            emitPsoCtx(7u + i, R_028760_SX_MRT0_BLEND_OPT + i * 4u, sxOpt);
+            emitPsoCtx(11u + i, R_028780_CB_BLEND0_CONTROL + i * 4u, _pso->_cbBlendControl[i]);
         }
-        emitCtx(R_028808_CB_COLOR_CONTROL, S_028808_MODE(cbTargetMask ? V_028808_CB_NORMAL : V_028808_CB_DISABLE) |
-                                           S_028808_DISABLE_DUAL_QUAD(anyBlendEn ? 1u : 0u) |
-                                           S_028808_ROP3(0xCCu));
-        emitCtx(R_028238_CB_TARGET_MASK, cbTargetMask);
-        emitCtx(R_02823C_CB_SHADER_MASK, cbShaderMask ? cbShaderMask : 0xFu);
+        emitPsoCtx(15, R_028808_CB_COLOR_CONTROL, S_028808_MODE(cbTargetMask ? V_028808_CB_NORMAL : V_028808_CB_DISABLE) |
+                                                  S_028808_DISABLE_DUAL_QUAD(anyBlendEn ? 1u : 0u) |
+                                                  S_028808_ROP3(0xCCu));
+        emitPsoCtx(16, R_028238_CB_TARGET_MASK, cbTargetMask);
+        emitPsoCtx(17, R_02823C_CB_SHADER_MASK, cbShaderMask ? cbShaderMask : 0xFu);
 
         const uint64_t vsVa = _pso->_vsCodeBo.gpuAddress;
         emitSh2(R_00B320_SPI_SHADER_PGM_LO_ES, static_cast<uint32_t>(vsVa >> 8), static_cast<uint32_t>(vsVa >> 40));
@@ -2760,8 +2798,8 @@ struct PhxCmdOp {
                                                   S_00B204_INST_PREF_SIZE(vs.rsrc3 & 0xFu));
 
         const uint32_t nParams = vs.numParamExports;
-        emitCtx(R_0286C4_SPI_VS_OUT_CONFIG, S_0286C4_VS_EXPORT_COUNT(nParams ? nParams - 1u : 0u) |
-                                            S_0286C4_NO_PC_EXPORT(nParams == 0 ? 1u : 0u));
+        emitPsoCtx(18, R_0286C4_SPI_VS_OUT_CONFIG, S_0286C4_VS_EXPORT_COUNT(nParams ? nParams - 1u : 0u) |
+                                                   S_0286C4_NO_PC_EXPORT(nParams == 0 ? 1u : 0u));
 
         const uint64_t psVa = _pso->_psCodeBo.gpuAddress;
         emitSh2(R_00B020_SPI_SHADER_PGM_LO_PS, static_cast<uint32_t>(psVa >> 8), static_cast<uint32_t>(psVa >> 40));
@@ -2781,19 +2819,24 @@ struct PhxCmdOp {
             }
         }
 
-        emitCtx(R_028714_SPI_SHADER_COL_FORMAT, spiColFmt);
-        emitCtx(R_0286CC_SPI_PS_INPUT_ENA, ps.spiPsInputEna);
-        emitCtx(R_0286D0_SPI_PS_INPUT_ADDR, ps.spiPsInputAddr);
+        emitPsoCtx(19, R_028714_SPI_SHADER_COL_FORMAT, spiColFmt);
+        emitPsoCtx(20, R_0286CC_SPI_PS_INPUT_ENA, ps.spiPsInputEna);
+        emitPsoCtx(21, R_0286D0_SPI_PS_INPUT_ADDR, ps.spiPsInputAddr);
         const uint32_t psNumInterp = ps.numParamInputs;
-        emitCtx(R_0286D8_SPI_PS_IN_CONTROL, S_0286D8_NUM_INTERP(psNumInterp) | S_0286D8_PS_W32_EN(1));
-        emitCtx(R_02880C_DB_SHADER_CONTROL,
-                S_02880C_Z_ORDER(V_02880C_EARLY_Z_THEN_LATE_Z) |
-                S_02880C_KILL_ENABLE(ps.usesDiscard ? 1u : 0u));
+        emitPsoCtx(22, R_0286D8_SPI_PS_IN_CONTROL, S_0286D8_NUM_INTERP(psNumInterp) | S_0286D8_PS_W32_EN(1));
+        emitPsoCtx(23, R_02880C_DB_SHADER_CONTROL,
+                   S_02880C_Z_ORDER(V_02880C_EARLY_Z_THEN_LATE_Z) |
+                   S_02880C_KILL_ENABLE(ps.usesDiscard ? 1u : 0u));
         for (uint32_t i = 0; i < psNumInterp; i++) {
             const uint32_t cntl = (i < nParams) ? S_028644_OFFSET(i)
                                                 : (S_028644_OFFSET(0x20u) | S_028644_DEFAULT_VAL(0u));
-            emitCtx(R_028644_SPI_PS_INPUT_CNTL_0 + i * 4u, cntl);
+            if (!(_psoPsInputCntlMask & (1u << i)) || _psoPsInputCntl[i] != cntl) {
+                emitCtx(R_028644_SPI_PS_INPUT_CNTL_0 + i * 4u, cntl);
+                _psoPsInputCntl[i] = cntl;
+                _psoPsInputCntlMask |= (1u << i);
+            }
         }
+        _psoCtxValid = YES;
         _emittedPso = _pso;
     }
 
